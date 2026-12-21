@@ -147,6 +147,7 @@ class ModelManager:
         self.active_backend: str = ""
         self.active_model: str = ""
         self.active_base_url: str = ""
+        self._native_tools_disabled: bool = False
         self._llama_proc: Optional[subprocess.Popen[bytes]] = None
         self._atexit_registered = False
 
@@ -278,6 +279,7 @@ class ModelManager:
         self.active_backend = "ollama"
         self.active_base_url = "http://127.0.0.1:11434/v1"
         self.active_model = chosen
+        self._native_tools_disabled = False
         self._register_cleanup()
         return True, f"Connected to Ollama model `{chosen}` (ctx={self.config.ctx_size})."
 
@@ -294,6 +296,7 @@ class ModelManager:
         self.active_backend = "openai"
         self.active_base_url = url
         self.active_model = chosen
+        self._native_tools_disabled = False
         return True, f"Connected to {url} using `{chosen}`."
 
     def load_gguf(self, gguf_path: Path) -> tuple[bool, str]:
@@ -383,6 +386,7 @@ class ModelManager:
                     self.active_backend = "llama_server"
                     self.active_base_url = f"http://127.0.0.1:{port}/v1"
                     self.active_model = gguf_path.name
+                    self._native_tools_disabled = False
                     self.config.gguf_path = str(gguf_path)
                     return True, (
                         f"Loaded `{gguf_path.name}` via llama-server "
@@ -433,6 +437,63 @@ class ModelManager:
         self.active_base_url = ""
         return msg
 
+    @staticmethod
+    def _prepare_messages(
+        messages: list[dict[str, Any]],
+        fallback_tools: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Normalize messages for strict Jinja templates (merge consecutive user turns; optionally inline tools)."""
+        prepared: list[dict[str, Any]] = []
+        for idx, m in enumerate(messages):
+            role = m.get("role", "user")
+            content = m.get("content")
+            if fallback_tools is not None:
+                if role == "tool":
+                    role = "user"
+                    tname = m.get("name", "tool")
+                    content = f"[Tool result from {tname}]:\n{content or ''}"
+                elif role == "assistant" and m.get("tool_calls"):
+                    calls_txt = "\n".join(
+                        f"<tool_call>{json.dumps({'name': tc.get('function', {}).get('name', ''), 'arguments': json.loads(tc.get('function', {}).get('arguments', '{}')) if isinstance(tc.get('function', {}).get('arguments'), str) else tc.get('function', {}).get('arguments', {})})}</tool_call>"
+                        for tc in m["tool_calls"]
+                    )
+                    content = f"{content or ''}\n{calls_txt}".strip()
+
+            msg: dict[str, Any] = {"role": role, "content": content if content is not None else ""}
+            if fallback_tools is None and m.get("tool_calls"):
+                msg["tool_calls"] = m["tool_calls"]
+            if fallback_tools is None and m.get("tool_call_id"):
+                msg["tool_call_id"] = m["tool_call_id"]
+            if fallback_tools is None and m.get("name"):
+                msg["name"] = m["name"]
+
+            if idx == 0 and role == "system" and fallback_tools:
+                tool_lines = [
+                    f"- {t['function']['name']}: {t['function'].get('description', '')} "
+                    f"params={json.dumps(t['function'].get('parameters', {}).get('required', []))}"
+                    for t in fallback_tools
+                    if "function" in t
+                ]
+                msg["content"] = (
+                    f"{msg['content']}\n\n"
+                    "To call a tool, output:\n"
+                    "<tool_call>{\"name\": \"tool_name\", \"arguments\": {...}}</tool_call>\n"
+                    "Available tools:\n" + "\n".join(tool_lines)
+                )
+
+            # Merge consecutive user string messages so strict templates (e.g. Mistral) don't reject them
+            if (
+                prepared
+                and prepared[-1]["role"] == "user"
+                and msg["role"] == "user"
+                and isinstance(prepared[-1]["content"], str)
+                and isinstance(msg["content"], str)
+            ):
+                prepared[-1]["content"] = f"{prepared[-1]['content']}\n\n{msg['content']}"
+            else:
+                prepared.append(msg)
+        return prepared
+
     def chat_completion(
         self,
         messages: list[dict[str, Any]],
@@ -445,14 +506,20 @@ class ModelManager:
         if not self.is_connected():
             raise RuntimeError("No model connected. Run /model to load or select a model.")
 
+        use_native_tools = bool(tools) and not self._native_tools_disabled
+        req_messages = self._prepare_messages(
+            messages,
+            fallback_tools=tools if (tools and not use_native_tools) else None,
+        )
+
         payload: dict[str, Any] = {
             "model": self.active_model,
-            "messages": messages,
+            "messages": req_messages,
             "temperature": self.config.temperature,
             "max_tokens": self.config.max_tokens,
             "stream": True,
         }
-        if tools:
+        if use_native_tools and tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
 
@@ -474,6 +541,23 @@ class ModelManager:
             with client.stream("POST", url, json=payload, headers=headers) as resp:
                 if resp.status_code >= 400:
                     body = resp.read().decode("utf-8", errors="replace")
+                    if (
+                        use_native_tools
+                        and resp.status_code == 400
+                        and (
+                            "Unable to generate parser for this template" in body
+                            or "Automatic parser generation failed" in body
+                            or "Jinja Exception" in body
+                        )
+                    ):
+                        self._native_tools_disabled = True
+                        return self.chat_completion(
+                            messages,
+                            tools=tools,
+                            on_token=on_token,
+                            on_reasoning=on_reasoning,
+                            cancel_event=cancel_event,
+                        )
                     raise RuntimeError(f"Model server error {resp.status_code}: {body[:500]}")
 
                 for line in resp.iter_lines():
