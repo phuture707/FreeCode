@@ -213,6 +213,52 @@ class ContextManager:
                 lines.append(f"- Tool output ({m.get('name', 'tool')}): {content[:120]}")
         return "\n".join(lines[-25:])
 
+    def emergency_shrink(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        target_ratio: float = 0.72,
+    ) -> CompactionResult:
+        """Aggressively shrink messages deterministically after exceed_context_size_error."""
+        before = estimate_messages_tokens(messages, tools=tools)
+        target_tokens = int(max(512, self.config.ctx_size) * target_ratio)
+        trimmed = 0
+
+        # 1. Trim older tool outputs down aggressively
+        trimmed += self._trim_old_tool_outputs(messages, keep_last_tools=1)
+
+        # 2. Compact older turns deterministically (no LLM call — prompt is already over budget)
+        split_idx = self._find_safe_split_index(messages)
+        if split_idx > 1:
+            old_msgs = messages[1:split_idx]
+            summary = self._deterministic_fallback_summary(old_msgs)
+            messages[1:split_idx] = [{"role": "user", "content": summary}]
+            trimmed += len(old_msgs)
+
+        # 3. If still large, truncate even the newest tool output(s) down progressively
+        for cap in (12000, 6000, 2500, 1000):
+            if estimate_messages_tokens(messages, tools=tools) <= target_tokens:
+                break
+            for m in messages:
+                if m.get("role") == "tool":
+                    c = m.get("content") or ""
+                    if isinstance(c, str) and len(c) > cap:
+                        m["content"] = truncate_tool_output(c, max_chars=cap)
+                        trimmed += 1
+
+        # 4. Last resort: drop oldest non-system messages before the latest user/tool tail
+        while len(messages) > 3 and estimate_messages_tokens(messages, tools=tools) > target_tokens:
+            dropped = messages.pop(1)
+            if dropped.get("role") == "assistant" and messages[1].get("role") == "tool":
+                while len(messages) > 2 and messages[1].get("role") == "tool":
+                    messages.pop(1)
+            trimmed += 1
+
+        after = estimate_messages_tokens(messages, tools=tools)
+        self.last_reported_prompt_tokens = 0
+        self.compaction_count += 1
+        return CompactionResult(trimmed > 0, before, after, trimmed, "Emergency context shrink")
+
     def maybe_compact(
         self,
         messages: list[dict[str, Any]],

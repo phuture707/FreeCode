@@ -128,6 +128,7 @@ class LocalAgent:
 
         final_text = ""
         tool_parse_retries = 0
+        ctx_retries = 0
         seen_tool_calls: dict[str, int] = {}
         for step in range(self.config.max_agent_steps):
             if self.cancel_event.is_set():
@@ -186,20 +187,18 @@ class LocalAgent:
                 return final_text or "Stopped by user."
             except RuntimeError as e:
                 err_str = str(e)
-                if "exceed_context_size_error" in err_str:
-                    self.console.print("\n[yellow]Context limit reached; compacting history and retrying...[/yellow]")
-                    self.context.maybe_compact(
-                        self.messages, self.model_manager, force=True, tools=TOOL_SCHEMAS
+                if "exceed_context_size_error" in err_str and ctx_retries < 2:
+                    ctx_retries += 1
+                    ratio = 0.70 if ctx_retries == 1 else 0.48
+                    if self.on_status_cb:
+                        self.on_status_cb(f"Context limit reached; shrinking history & retrying ({ctx_retries}/2)...")
+                    self.console.print(
+                        f"\n[yellow]Context limit reached; shrinking history and retrying ({ctx_retries}/2)...[/yellow]"
                     )
-                    self.context._trim_old_tool_outputs(self.messages, keep_last_tools=1)
-                    streamed_any = False
-                    started_reasoning = False
-                    resp = self.model_manager.chat_completion(
-                        self.messages,
-                        tools=TOOL_SCHEMAS,
-                        on_token=on_tok,
-                        on_reasoning=on_reasoning,
+                    self.context.emergency_shrink(
+                        self.messages, tools=TOOL_SCHEMAS, target_ratio=ratio
                     )
+                    continue
                 elif "Failed to parse tool call arguments as JSON" in err_str and tool_parse_retries < 4:
                     tool_parse_retries += 1
                     if self.on_status_cb:
