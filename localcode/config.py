@@ -11,6 +11,14 @@ from typing import Any, Optional
 GLOBAL_DIR = Path.home() / ".localcode"
 GLOBAL_CONFIG_PATH = GLOBAL_DIR / "config.json"
 
+
+def get_central_models_dir() -> Path:
+    """Return the single shared FreeCode models directory (install_dir/models or ~/.localcode/models)."""
+    pkg_models = Path(__file__).resolve().parent.parent / "models"
+    if pkg_models.is_dir() or (pkg_models.parent / "pyproject.toml").is_file():
+        return pkg_models
+    return GLOBAL_DIR / "models"
+
 MODEL_OVERRIDABLE_FIELDS: dict[str, type] = {
     "ctx_size": int,
     "gpu_layers": int,

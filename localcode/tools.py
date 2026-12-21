@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -387,7 +388,7 @@ class ToolExecutor:
             errors="replace",
             creationflags=creationflags,
         )
-        deadline = __import__("time").time() + timeout
+        deadline = time.time() + timeout
         while proc.poll() is None:
             if self.cancel_event is not None and self.cancel_event.is_set():
                 proc.terminate()
@@ -396,14 +397,14 @@ class ToolExecutor:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                 return "Command cancelled by user."
-            if __import__("time").time() >= deadline:
+            if time.time() >= deadline:
                 proc.terminate()
                 try:
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     proc.kill()
                 raise subprocess.TimeoutExpired(shell_cmd, timeout)
-            __import__("time").sleep(0.15)
+            time.sleep(0.15)
         out_raw, err_raw = proc.communicate()
         out = (out_raw or "").strip()
         err = (err_raw or "").strip()

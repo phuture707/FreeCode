@@ -25,7 +25,7 @@ from rich.console import Console
 
 from . import __version__
 from .agent import LocalAgent
-from .config import GLOBAL_DIR, MODEL_OVERRIDABLE_FIELDS, Config, canonical_model_key
+from .config import GLOBAL_DIR, MODEL_OVERRIDABLE_FIELDS, Config, canonical_model_key, get_central_models_dir
 from .model_manager import ModelManager, find_gguf_files, list_ollama_models
 from .tools import IGNORE_DIRS, TOOL_SCHEMAS
 
@@ -232,6 +232,7 @@ class LocalCodeGUI:
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.console = Console(quiet=True)
         self._busy = False
+        self._loading_model = False
         self._busy_started_at = 0.0
         self._activity_text = "Idle"
         self._stream_started = False
@@ -653,7 +654,7 @@ class LocalCodeGUI:
             f"{label} ({size_gb:.1f} GB) is rated '{fit}' for your system. Download anyway?",
         ):
             return
-        models_dir = self.workspace / "models"
+        models_dir = get_central_models_dir()
         models_dir.mkdir(parents=True, exist_ok=True)
         first_path = models_dir / Path(parts[0][0]).name
         self.hf_status_var.set(f"Downloading {label} ({size_gb:.1f} GB)...")
@@ -1062,6 +1063,10 @@ class LocalCodeGUI:
             threading.Thread(target=worker, daemon=True).start()
 
     def _load_gguf_async(self, path: Path) -> None:
+        if self._loading_model:
+            self._append_chat("A model load is already in progress...\n", "sys")
+            return
+        self._loading_model = True
         self._append_chat(f"Loading `{path.name}` via llama-server...\n", "sys")
 
         def worker() -> None:
@@ -1117,10 +1122,11 @@ class LocalCodeGUI:
         attach_dir = GLOBAL_DIR / "attachments"
         attach_dir.mkdir(parents=True, exist_ok=True)
         out = attach_dir / f"clipboard_{int(time.time() * 1000)}.png"
+        ps_out = str(out).replace("'", "''")
         ps = (
             "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
             "$img=[System.Windows.Forms.Clipboard]::GetImage(); "
-            f"if($img){{$img.Save('{str(out)}',[System.Drawing.Imaging.ImageFormat]::Png); 'OK'}}"
+            f"if($img){{$img.Save('{ps_out}',[System.Drawing.Imaging.ImageFormat]::Png); 'OK'}}"
         )
         try:
             res = subprocess.run(
@@ -1341,7 +1347,7 @@ class LocalCodeGUI:
         if not match:
             return
         _, filename, url = match
-        models_dir = self.workspace / "models"
+        models_dir = get_central_models_dir()
         models_dir.mkdir(parents=True, exist_ok=True)
         out_path = models_dir / filename
         self._append_setup_log(f"Downloading {filename} -> {out_path} ...")
@@ -1380,6 +1386,7 @@ class LocalCodeGUI:
                 kind, payload = self.ui_queue.get_nowait()
                 if kind == "model_loaded":
                     ok, msg = payload
+                    self._loading_model = False
                     self._update_status_bar()
                     self._load_config_form(self.config.active_model_key())
                     self._append_chat(msg + "\n", "sys" if ok else "err")

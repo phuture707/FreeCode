@@ -19,10 +19,11 @@ from typing import Any, Callable, Optional
 import httpx
 import psutil
 
-from .config import Config, GLOBAL_DIR
+from .config import Config, GLOBAL_DIR, get_central_models_dir
 
 
 DEFAULT_GGUF_DIRS = [
+    get_central_models_dir(),
     Path.home() / ".lmstudio" / "models",
     Path.home() / ".cache" / "huggingface",
     Path.home() / "models",
