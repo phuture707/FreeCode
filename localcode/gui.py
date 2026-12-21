@@ -1,0 +1,1519 @@
+"""Desktop GUI for localcode: setup/dependencies, per-model config, model runner, and chat."""
+
+from __future__ import annotations
+
+import base64
+import json
+import mimetypes
+import os
+import queue
+import re
+import shutil
+import subprocess
+import threading
+import time
+import tkinter as tk
+import urllib.parse
+import urllib.request
+import zipfile
+from pathlib import Path
+from tkinter import filedialog, messagebox, scrolledtext, ttk
+from typing import Any
+
+import psutil
+from rich.console import Console
+
+from . import __version__
+from .agent import LocalAgent
+from .config import GLOBAL_DIR, MODEL_OVERRIDABLE_FIELDS, Config, canonical_model_key
+from .model_manager import ModelManager, find_gguf_files, list_ollama_models
+from .tools import IGNORE_DIRS, TOOL_SCHEMAS
+
+RECOMMENDED_MODELS = [
+    (
+        "Qwen3.8-27B (UD-IQ4_XS, 13.4 GB — Best for 16GB+ VRAM)",
+        "Qwen3.8-27B-UD-IQ4_XS.gguf",
+        "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-UD-IQ4_XS.gguf",
+    ),
+    (
+        "Qwen3-14B (Q4_K_M, 8.4 GB — Fast for 10–12GB+ VRAM)",
+        "Qwen3-14B-Q4_K_M.gguf",
+        "https://huggingface.co/Qwen/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf",
+    ),
+    (
+        "Qwen2.5-Coder-7B (Q4_K_M, 4.7 GB — Lightweight 6–8GB VRAM)",
+        "Qwen2.5-Coder-7B-Instruct-Q4_K_M.gguf",
+        "https://huggingface.co/Qwen/Qwen2.5-Coder-7B-Instruct-GGUF/resolve/main/qwen2.5-coder-7b-instruct-q4_k_m.gguf",
+    ),
+]
+
+
+def _no_window_flags() -> int:
+    return subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+
+
+def detect_gpu_info() -> tuple[str, str]:
+    """Return (gpu_name, cuda_version) using nvidia-smi if available."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return ("No NVIDIA GPU detected", "")
+    flags = _no_window_flags()
+    try:
+        out = subprocess.check_output(
+            [smi, "--query-gpu=name,memory.total", "--format=csv,noheader"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=3,
+            creationflags=flags,
+        ).strip()
+        full = subprocess.check_output(
+            [smi], stderr=subprocess.DEVNULL, text=True, timeout=3, creationflags=flags
+        )
+        cuda_ver = ""
+        for line in full.splitlines():
+            if "CUDA" in line and "Version:" in line:
+                cuda_ver = line.split("Version:")[-1].strip().split()[0]
+                break
+        return (out.splitlines()[0] if out else "NVIDIA GPU", cuda_ver)
+    except Exception:
+        return ("NVIDIA GPU (nvidia-smi error)", "")
+
+
+def detect_system_specs() -> tuple[str, float, str, float]:
+    """Return (gpu_name, vram_gb, cuda_version, ram_gb)."""
+    ram_gb = psutil.virtual_memory().total / (1024**3)
+    gpu_name, cuda_ver = detect_gpu_info()
+    vram_gb = 0.0
+    smi = shutil.which("nvidia-smi")
+    if smi:
+        try:
+            mem_mib = subprocess.check_output(
+                [smi, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+                creationflags=_no_window_flags(),
+            ).strip().splitlines()[0]
+            vram_gb = float(mem_mib) / 1024.0
+        except Exception:
+            pass
+    return (gpu_name, vram_gb, cuda_ver, ram_gb)
+
+
+def _gguf_total_gb(path: Path) -> float:
+    """Return total size in GB for a GGUF file (summing all shards if split)."""
+    try:
+        m = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", path.name, re.I)
+        if m:
+            total_parts = int(m.group(2))
+            total_bytes = 0
+            for idx in range(1, total_parts + 1):
+                part = path.with_name(
+                    re.sub(r"-(\d{5})-of-(\d{5}\.gguf)$", f"-{idx:05d}-of-\\2", path.name, flags=re.I)
+                )
+                if part.is_file():
+                    total_bytes += part.stat().st_size
+            if total_bytes > 0:
+                return total_bytes / (1024**3)
+        return path.stat().st_size / (1024**3)
+    except OSError:
+        return 0.0
+
+
+def detect_vram_usage() -> tuple[float, float, int] | None:
+    """Return (used_gb, total_gb, gpu_util_pct) via nvidia-smi, or None."""
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        line = subprocess.check_output(
+            [smi, "--query-gpu=memory.used,memory.total,utilization.gpu", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+            creationflags=_no_window_flags(),
+        ).strip().splitlines()[0]
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 3:
+            used_gb = float(parts[0]) / 1024.0
+            total_gb = float(parts[1]) / 1024.0
+            util = int(float(parts[2]))
+            return (used_gb, total_gb, util)
+    except Exception:
+        pass
+    return None
+
+
+def classify_gguf_fit(size_gb: float, vram_gb: float, ram_gb: float) -> str:
+    """Rate how well a GGUF file size fits the user's GPU VRAM + System RAM."""
+    if vram_gb >= 4.0:
+        if size_gb <= vram_gb - 1.5:
+            return "FAST (100% VRAM)"
+        if size_gb <= vram_gb + min(4.0, ram_gb * 0.15):
+            return "GOOD (Light RAM spill)"
+    if size_gb <= ram_gb * 0.75:
+        return "SLOW (Mostly CPU/RAM)"
+    return "TOO BIG"
+
+
+def fetch_hf_gguf_repos(query: str, limit: int = 20) -> list[dict[str, Any]]:
+    """Query free public Hugging Face Hub API for GGUF repositories."""
+    q = urllib.parse.quote(query.strip() or "gguf")
+    url = f"https://huggingface.co/api/models?search={q}&filter=gguf&sort=downloads&direction=-1&limit={limit}"
+    req = urllib.request.Request(url, headers={"User-Agent": "localcode-gui/1.0"})
+    with urllib.request.urlopen(req, timeout=12) as r:
+        data = json.loads(r.read().decode("utf-8"))
+    return [
+        {
+            "id": item.get("id", ""),
+            "downloads": int(item.get("downloads") or 0),
+            "likes": int(item.get("likes") or 0),
+        }
+        for item in data
+        if item.get("id")
+    ]
+
+
+def fetch_hf_repo_ggufs(repo_id: str) -> list[dict[str, Any]]:
+    """Return list of {label, size_gb, parts: [(filename, url), ...]} grouping split GGUFs together."""
+    url = f"https://huggingface.co/api/models/{urllib.parse.quote(repo_id, safe='/')}?blobs=true"
+    req = urllib.request.Request(url, headers={"User-Agent": "localcode-gui/1.0"})
+    with urllib.request.urlopen(req, timeout=12) as r:
+        data = json.loads(r.read().decode("utf-8"))
+
+    groups: dict[str, dict[str, Any]] = {}
+    for sib in data.get("siblings", []):
+        fn = sib.get("rfilename", "")
+        sz = int(sib.get("size") or 0)
+        if not fn.lower().endswith(".gguf"):
+            continue
+        low = fn.lower()
+        if "mmproj" in low or "imatrix" in low or "/bf16/" in low or low.startswith("bf16/"):
+            continue
+        dl_url = f"https://huggingface.co/{repo_id}/resolve/main/{urllib.parse.quote(fn, safe='/')}"
+        m_split = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", fn, re.I)
+        if m_split:
+            group_key = re.sub(r"-\d{5}-of-\d{5}\.gguf$", "", fn, flags=re.I)
+            entry = groups.setdefault(
+                group_key,
+                {
+                    "label": f"{Path(group_key).name} ({int(m_split.group(2))}-part split)",
+                    "size_gb": 0.0,
+                    "parts": [],
+                },
+            )
+            entry["size_gb"] += sz / (1024**3)
+            entry["parts"].append((fn, dl_url))
+        else:
+            groups[fn] = {
+                "label": Path(fn).name,
+                "size_gb": sz / (1024**3),
+                "parts": [(fn, dl_url)],
+            }
+
+    for entry in groups.values():
+        entry["parts"].sort(key=lambda p: p[0])
+    return sorted(groups.values(), key=lambda x: x["size_gb"])
+
+
+def find_llama_server_path() -> str | None:
+    cuda_bin = GLOBAL_DIR / "llama-cuda" / ("llama-server.exe" if os.name == "nt" else "llama-server")
+    if cuda_bin.is_file():
+        return str(cuda_bin)
+    return shutil.which("llama-server")
+
+
+class LocalCodeGUI:
+    def __init__(self, root: tk.Tk, workspace: Path) -> None:
+        self.root = root
+        self.workspace = workspace.resolve()
+        self.config = Config.load(self.workspace)
+        self.model_manager = ModelManager(self.config, self.workspace)
+        self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
+        self.console = Console(quiet=True)
+        self._busy = False
+        self._busy_started_at = 0.0
+        self._activity_text = "Idle"
+        self._stream_started = False
+        self._think_started = False
+        self._prompt_history: list[str] = []
+        self._history_idx: int = -1
+        self._attachments: list[Path] = []
+        self._last_reply: str = ""
+        self.agent = self._make_agent()
+        self._setting_vars: dict[str, tk.StringVar] = {}
+        self._setting_sources: dict[str, tk.Label] = {}
+        self._model_choices: list[tuple[str, str]] = []  # (display, key_or_path)
+
+        self.root.title(f"FreeCode v{__version__} — Local AI Coding Assistant")
+        self.root.geometry("1080x740")
+        self.root.minsize(880, 600)
+
+        self._apply_theme()
+        self._build_ui()
+        self.root.after(100, self._poll_queue)
+        self.root.after(50, self._refresh_env_and_models_async)
+        self.root.after(150, self._refresh_ws_files_async)
+        self.root.after(1500, self._poll_vram_async)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _apply_theme(self) -> None:
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        bg = "#14171d"
+        fg = "#e6edf3"
+        panel = "#1c2128"
+        accent = "#2f81f7"
+        self.root.configure(bg=bg)
+        style.configure(".", background=bg, foreground=fg, fieldbackground=panel)
+        style.configure("TFrame", background=bg)
+        style.configure("TLabelframe", background=bg, foreground=fg)
+        style.configure("TLabelframe.Label", background=bg, foreground="#58a6ff", font=("Segoe UI", 10, "bold"))
+        style.configure("TLabel", background=bg, foreground=fg, font=("Segoe UI", 9))
+        style.configure("TButton", background="#282e37", foreground=fg, padding=(10, 5))
+        style.map("TButton", background=[("active", "#363e4a")])
+        style.configure("Accent.TButton", background=accent, foreground="#ffffff", font=("Segoe UI", 9, "bold"))
+        style.map("Accent.TButton", background=[("active", "#4590ff")])
+        style.configure("TNotebook", background=bg, borderwidth=0)
+        style.configure("TNotebook.Tab", background=panel, foreground=fg, padding=(14, 7))
+        style.map("TNotebook.Tab", background=[("selected", "#282e37")], foreground=[("selected", "#ffffff")])
+        style.configure("TEntry", fieldbackground=panel, foreground=fg, insertcolor=fg)
+        style.configure("TCombobox", fieldbackground=panel, foreground=fg)
+        style.configure("TCheckbutton", background=bg, foreground=fg)
+
+    def _build_ui(self) -> None:
+        # Top status bar
+        top = ttk.Frame(self.root, padding=(10, 8))
+        top.pack(fill=tk.X)
+
+        self.status_var = tk.StringVar(value="Model: not loaded")
+        ttk.Label(top, textvariable=self.status_var, font=("Segoe UI", 10, "bold")).pack(side=tk.LEFT)
+
+        ttk.Button(top, text="Unload / Free VRAM", command=self._unload_model).pack(side=tk.RIGHT, padx=(6, 0))
+        ttk.Button(top, text="Load Active Model", style="Accent.TButton", command=self._load_active_model).pack(
+            side=tk.RIGHT, padx=(6, 0)
+        )
+
+        vram_bar = ttk.Frame(self.root, padding=(10, 0, 10, 4))
+        vram_bar.pack(fill=tk.X)
+        self.vram_var = tk.StringVar(value="VRAM: checking...")
+        self.vram_label = tk.Label(
+            vram_bar,
+            textvariable=self.vram_var,
+            bg="#14171d",
+            fg="#8b949e",
+            font=("Segoe UI", 9, "bold"),
+            anchor="w",
+        )
+        self.vram_label.pack(fill=tk.X)
+
+        # Notebook tabs
+        self.nb = ttk.Notebook(self.root)
+        self.nb.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+        self.tab_chat = ttk.Frame(self.nb, padding=10)
+        self.tab_models = ttk.Frame(self.nb, padding=10)
+        self.tab_browser = ttk.Frame(self.nb, padding=10)
+        self.tab_setup = ttk.Frame(self.nb, padding=10)
+
+        self.nb.add(self.tab_chat, text="Chat & Workspace")
+        self.nb.add(self.tab_models, text="Models & Per-Model Config")
+        self.nb.add(self.tab_browser, text="Online Model Browser")
+        self.nb.add(self.tab_setup, text="Setup & Dependencies")
+
+        self._build_chat_tab()
+        self._build_models_tab()
+        self._build_browser_tab()
+        self._build_setup_tab()
+
+    def _build_chat_tab(self) -> None:
+        ws_bar = ttk.Frame(self.tab_chat)
+        ws_bar.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(ws_bar, text="Workspace:").pack(side=tk.LEFT)
+        self.ws_var = tk.StringVar(value=str(self.workspace))
+        ws_values = list(dict.fromkeys([str(self.workspace), *self.config.recent_workspaces]))
+        self.ws_combo = ttk.Combobox(ws_bar, textvariable=self.ws_var, values=ws_values, state="readonly")
+        self.ws_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        self.ws_combo.bind("<<ComboboxSelected>>", lambda _e: self._switch_workspace(Path(self.ws_var.get())))
+        ttk.Button(ws_bar, text="Browse...", command=self._choose_workspace).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(ws_bar, text="Open", command=self._open_workspace_folder).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(ws_bar, text="Memory", command=self._open_memory_dialog).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(ws_bar, text="Compact", command=self._compact_now).pack(side=tk.LEFT, padx=(0, 8))
+        self.auto_var = tk.BooleanVar(value=self.config.auto_approve)
+        ttk.Checkbutton(
+            ws_bar, text="Auto-approve", variable=self.auto_var, command=self._toggle_auto
+        ).pack(side=tk.LEFT)
+
+        chat_paned = ttk.PanedWindow(self.tab_chat, orient=tk.HORIZONTAL)
+        chat_paned.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        ws_panel = ttk.Labelframe(chat_paned, text="Workspace Files", padding=6)
+        chat_paned.add(ws_panel, weight=1)
+        self._ws_all_files: list[Path] = []
+        self.ws_filter_var = tk.StringVar()
+        self.ws_filter_var.trace_add("write", lambda *_a: self._filter_ws_files())
+        ttk.Entry(ws_panel, textvariable=self.ws_filter_var).pack(fill=tk.X, pady=(0, 4))
+        self.ws_file_list = tk.Listbox(
+            ws_panel, bg="#0d1117", fg="#e6edf3", selectbackground="#2f81f7", font=("Consolas", 8), exportselection=False
+        )
+        self.ws_file_list.pack(fill=tk.BOTH, expand=True, pady=(0, 4))
+        self.ws_file_list.bind("<Double-Button-1>", lambda _e: self._attach_ws_selected())
+        ws_btns = ttk.Frame(ws_panel)
+        ws_btns.pack(fill=tk.X)
+        ttk.Button(ws_btns, text="+ Attach", command=self._attach_ws_selected).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(ws_btns, text="Refresh", command=self._refresh_ws_files_async).pack(side=tk.LEFT, padx=(4, 0))
+
+        chat_right = ttk.Frame(chat_paned)
+        chat_paned.add(chat_right, weight=4)
+
+        self.chat_log = scrolledtext.ScrolledText(
+            chat_right,
+            wrap=tk.WORD,
+            bg="#0d1117",
+            fg="#e6edf3",
+            insertbackground="#e6edf3",
+            font=("Consolas", 10),
+            state=tk.DISABLED,
+        )
+        self.chat_log.pack(fill=tk.BOTH, expand=True)
+        self.chat_log.tag_configure("user", foreground="#7ee787", font=("Consolas", 10, "bold"))
+        self.chat_log.tag_configure("assistant", foreground="#79c0ff")
+        self.chat_log.tag_configure("think", foreground="#8b949e", font=("Consolas", 9, "italic"))
+        self.chat_log.tag_configure("sys", foreground="#8b949e")
+        self.chat_log.tag_configure("err", foreground="#ff7b72")
+
+        self.activity_var = tk.StringVar(value="Idle")
+        ttk.Label(
+            self.tab_chat,
+            textvariable=self.activity_var,
+            foreground="#d29922",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(fill=tk.X, pady=(0, 4))
+
+        attach_bar = ttk.Frame(self.tab_chat)
+        attach_bar.pack(fill=tk.X, pady=(0, 4))
+        self.attach_var = tk.StringVar(value="")
+        self.attach_label = ttk.Label(attach_bar, textvariable=self.attach_var, foreground="#7ee787")
+        self.attach_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.clear_attach_btn = ttk.Button(attach_bar, text="Clear Attachments", command=self._clear_attachments)
+
+        inp_row = ttk.Frame(self.tab_chat)
+        inp_row.pack(fill=tk.X)
+        ttk.Button(inp_row, text="+", width=3, command=self._attach_files).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(inp_row, text="Paste Img", command=self._paste_clipboard_image).pack(side=tk.LEFT, padx=(0, 6))
+        self.prompt_entry = ttk.Entry(inp_row, font=("Segoe UI", 10))
+        self.prompt_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        self.prompt_entry.bind("<Return>", lambda _e: self._send_prompt())
+        self.prompt_entry.bind("<Up>", self._history_up)
+        self.prompt_entry.bind("<Down>", self._history_down)
+        self.prompt_entry.bind("<Control-v>", self._on_ctrl_v)
+        self.send_btn = ttk.Button(inp_row, text="Send", style="Accent.TButton", command=self._send_prompt)
+        self.send_btn.pack(side=tk.LEFT)
+        self.stop_btn = ttk.Button(inp_row, text="Stop", command=self._stop_generation, state=tk.DISABLED)
+        self.stop_btn.pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(inp_row, text="Copy Last", command=self._copy_last_reply).pack(side=tk.LEFT, padx=(6, 0))
+        ttk.Button(inp_row, text="Clear Chat", command=self._clear_chat).pack(side=tk.LEFT, padx=(6, 0))
+        self._try_enable_dnd()
+
+        self._append_chat(
+            "Ready. Go to 'Setup & Dependencies' if you haven't installed llama-server/models yet, "
+            "or click 'Load Active Model' above and start chatting.\n",
+            "sys",
+        )
+
+    def _build_models_tab(self) -> None:
+        paned = ttk.PanedWindow(self.tab_models, orient=tk.HORIZONTAL)
+        paned.pack(fill=tk.BOTH, expand=True)
+
+        # Left: model picker
+        left = ttk.Labelframe(paned, text="Available Models", padding=8)
+        paned.add(left, weight=1)
+
+        self.model_listbox = tk.Listbox(
+            left, bg="#0d1117", fg="#e6edf3", selectbackground="#2f81f7", font=("Segoe UI", 9), exportselection=False
+        )
+        self.model_listbox.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+        self.model_listbox.bind("<<ListboxSelect>>", self._on_model_select)
+
+        btn_col = ttk.Frame(left)
+        btn_col.pack(fill=tk.X)
+        ttk.Button(btn_col, text="Use & Load Selected", style="Accent.TButton", command=self._use_selected_model).pack(
+            fill=tk.X, pady=2
+        )
+        ttk.Button(btn_col, text="Set as Default Model", command=self._set_selected_default).pack(fill=tk.X, pady=2)
+        ttk.Button(btn_col, text="Browse .gguf File...", command=self._browse_gguf).pack(fill=tk.X, pady=2)
+        ttk.Button(btn_col, text="Refresh List", command=self._refresh_model_list).pack(fill=tk.X, pady=2)
+
+        # Right: per-model settings editor
+        right = ttk.Labelframe(paned, text="Per-Model Settings", padding=10)
+        paned.add(right, weight=2)
+
+        self.editing_model_var = tk.StringVar(value="")
+        hdr = ttk.Frame(right)
+        hdr.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(hdr, text="Editing config for:", font=("Segoe UI", 9, "bold")).pack(side=tk.LEFT)
+        ttk.Label(hdr, textvariable=self.editing_model_var, foreground="#79c0ff", font=("Segoe UI", 9, "bold")).pack(
+            side=tk.LEFT, padx=6
+        )
+
+        grid = ttk.Frame(right)
+        grid.pack(fill=tk.BOTH, expand=True)
+        for row_idx, (field_name, field_type) in enumerate(MODEL_OVERRIDABLE_FIELDS.items()):
+            ttk.Label(grid, text=f"{field_name} ({field_type.__name__}):").grid(
+                row=row_idx, column=0, sticky="w", padx=(0, 10), pady=3
+            )
+            var = tk.StringVar()
+            self._setting_vars[field_name] = var
+            ttk.Entry(grid, textvariable=var, width=30).grid(row=row_idx, column=1, sticky="ew", pady=3)
+            src_lbl = tk.Label(grid, text="default", bg="#14171d", fg="#8b949e", font=("Segoe UI", 8), width=10)
+            src_lbl.grid(row=row_idx, column=2, padx=(8, 0), sticky="w")
+            self._setting_sources[field_name] = src_lbl
+        grid.columnconfigure(1, weight=1)
+
+        actions = ttk.Frame(right)
+        actions.pack(fill=tk.X, pady=(10, 8))
+        ttk.Button(actions, text="Save for This Model", style="Accent.TButton", command=self._save_model_form).pack(
+            side=tk.LEFT
+        )
+        ttk.Button(actions, text="Reset Model Overrides", command=self._reset_model_form).pack(side=tk.LEFT, padx=8)
+
+        tips = ttk.Labelframe(right, text="Tuning Tips (What to Tweak if You Hit Issues)", padding=8)
+        tips.pack(fill=tk.X, pady=(4, 0))
+        tips_text = (
+            "• ctx_size (context window, use multiples of 512/1024): Raise (e.g. 16384 or 20480) for multi-file coding;\n"
+            "  lower (8192 or 12288) if generation crawls because VRAM spilled into system RAM.\n"
+            "• max_tokens: Max tokens per reply/tool call (default 8192). Raise (12288–16384) if big file writes get cut off.\n"
+            "• max_tool_output_chars: Max chars kept per read_file/command (default 24000). Raise if file reads/logs truncate.\n"
+            "• compact_threshold: When history compacts (default 0.82 = 82%). Raise (0.85–0.90) if earlier reads trim too soon;\n"
+            "  lower (0.65–0.75) if you hit context-overflow errors.\n"
+            "• gpu_layers: -1 puts all layers on GPU; set lower (e.g. 25) to split across GPU + RAM if a model won't fit.\n"
+            "  (Source badge: 'custom' = saved override for this model, 'default' = global default.)"
+        )
+        ttk.Label(tips, text=tips_text, foreground="#8b949e", justify=tk.LEFT, font=("Segoe UI", 8)).pack(anchor="w")
+
+    def _build_setup_tab(self) -> None:
+        env_box = ttk.Labelframe(self.tab_setup, text="Environment & Dependencies Check", padding=10)
+        env_box.pack(fill=tk.X, pady=(0, 10))
+
+        self.env_labels: dict[str, tk.StringVar] = {}
+        for idx, (key, label) in enumerate(
+            [
+                ("gpu", "GPU / CUDA:"),
+                ("llama", "llama-server:"),
+                ("ollama", "Ollama (optional):"),
+                ("models", "Local GGUF models:"),
+            ]
+        ):
+            ttk.Label(env_box, text=label, width=20).grid(row=idx, column=0, sticky="w", pady=2)
+            v = tk.StringVar(value="Checking...")
+            self.env_labels[key] = v
+            ttk.Label(env_box, textvariable=v).grid(row=idx, column=1, sticky="w", pady=2)
+
+        dep_btns = ttk.Frame(env_box)
+        dep_btns.grid(row=4, column=0, columnspan=2, sticky="w", pady=(8, 0))
+        ttk.Button(dep_btns, text="Re-check", command=self._refresh_env_status).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            dep_btns,
+            text="Install / Update CUDA llama-server",
+            style="Accent.TButton",
+            command=self._install_cuda_llama_server,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(dep_btns, text="Install Ollama (winget)", command=self._install_ollama).pack(side=tk.LEFT)
+
+        dl_box = ttk.Labelframe(self.tab_setup, text="Quick Model Downloader (Recommended GGUFs)", padding=10)
+        dl_box.pack(fill=tk.X, pady=(0, 10))
+
+        self.dl_choice_var = tk.StringVar(value=RECOMMENDED_MODELS[0][0])
+        cb = ttk.Combobox(
+            dl_box,
+            textvariable=self.dl_choice_var,
+            values=[m[0] for m in RECOMMENDED_MODELS],
+            state="readonly",
+            width=64,
+        )
+        cb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        ttk.Button(dl_box, text="Download & Set Default", style="Accent.TButton", command=self._download_selected).pack(
+            side=tk.LEFT
+        )
+
+        self.setup_log = scrolledtext.ScrolledText(
+            self.tab_setup,
+            height=14,
+            wrap=tk.WORD,
+            bg="#0d1117",
+            fg="#e6edf3",
+            font=("Consolas", 9),
+            state=tk.DISABLED,
+        )
+        self.setup_log.pack(fill=tk.BOTH, expand=True)
+
+    def _build_browser_tab(self) -> None:
+        self._hf_repos: list[dict[str, Any]] = []
+        self._hf_files: list[tuple[str, float, str]] = []
+        self._sys_vram_gb = 0.0
+        self._sys_ram_gb = psutil.virtual_memory().total / (1024**3)
+        self.spec_var = tk.StringVar(
+            value=f"Detecting GPU... | System RAM: {self._sys_ram_gb:.1f} GB"
+        )
+        spec_bar = ttk.Labelframe(self.tab_browser, text="Your Hardware & Recommendation", padding=8)
+        spec_bar.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(
+            spec_bar,
+            textvariable=self.spec_var,
+            foreground="#7ee787",
+            font=("Segoe UI", 9, "bold"),
+        ).pack(anchor="w")
+
+        search_row = ttk.Frame(self.tab_browser)
+        search_row.pack(fill=tk.X, pady=(0, 8))
+        ttk.Label(search_row, text="Search free Hugging Face GGUFs:").pack(side=tk.LEFT)
+        self.hf_query_var = tk.StringVar(value="Qwen3.8")
+        q_entry = ttk.Entry(search_row, textvariable=self.hf_query_var, width=32)
+        q_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
+        q_entry.bind("<Return>", lambda _e: self._search_hf_models())
+        ttk.Button(search_row, text="Search", style="Accent.TButton", command=self._search_hf_models).pack(
+            side=tk.LEFT, padx=(0, 4)
+        )
+        ttk.Button(
+            search_row,
+            text="Coding Picks",
+            command=lambda: (self.hf_query_var.set("Qwen3 coder"), self._search_hf_models()),
+        ).pack(side=tk.LEFT)
+
+        paned = ttk.PanedWindow(self.tab_browser, orient=tk.HORIZONTAL)
+        paned.pack(fill=tk.BOTH, expand=True)
+
+        left = ttk.Labelframe(paned, text="Repositories", padding=6)
+        paned.add(left, weight=1)
+        self.hf_repo_list = tk.Listbox(
+            left, bg="#0d1117", fg="#e6edf3", selectbackground="#2f81f7", font=("Segoe UI", 9), exportselection=False
+        )
+        self.hf_repo_list.pack(fill=tk.BOTH, expand=True)
+        self.hf_repo_list.bind("<<ListboxSelect>>", self._on_hf_repo_select)
+
+        right = ttk.Labelframe(paned, text="GGUF Files (with Hardware Fit)", padding=6)
+        paned.add(right, weight=2)
+        self.hf_file_list = tk.Listbox(
+            right, bg="#0d1117", fg="#e6edf3", selectbackground="#2f81f7", font=("Consolas", 9), exportselection=False
+        )
+        self.hf_file_list.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        dl_row = ttk.Frame(right)
+        dl_row.pack(fill=tk.X)
+        ttk.Button(
+            dl_row, text="Download & Set as Default", style="Accent.TButton", command=self._download_hf_selected
+        ).pack(side=tk.LEFT)
+        self.hf_status_var = tk.StringVar(value="Click Search or Coding Picks to browse free GGUF models.")
+        ttk.Label(dl_row, textvariable=self.hf_status_var, foreground="#8b949e").pack(side=tk.LEFT, padx=10)
+
+    def _search_hf_models(self) -> None:
+        query = self.hf_query_var.get().strip()
+        self.hf_status_var.set(f"Searching Hugging Face for '{query}'...")
+
+        def worker() -> None:
+            try:
+                repos = fetch_hf_gguf_repos(query)
+                self.ui_queue.put(("hf_repos", (True, repos)))
+            except Exception as e:
+                self.ui_queue.put(("hf_repos", (False, str(e))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_hf_repo_select(self, _evt: Any) -> None:
+        sel = self.hf_repo_list.curselection()
+        if not sel:
+            return
+        repo_id = self._hf_repos[sel[0]]["id"]
+        self.hf_status_var.set(f"Loading files in {repo_id}...")
+
+        def worker() -> None:
+            try:
+                files = fetch_hf_repo_ggufs(repo_id)
+                self.ui_queue.put(("hf_files", (True, (repo_id, files))))
+            except Exception as e:
+                self.ui_queue.put(("hf_files", (False, str(e))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _download_hf_selected(self) -> None:
+        sel = self.hf_file_list.curselection()
+        if not sel:
+            messagebox.showwarning("Select File", "Select a GGUF file on the right first.")
+            return
+        item = self._hf_files[sel[0]]
+        label = item["label"]
+        size_gb = item["size_gb"]
+        parts = item["parts"]
+        fit = classify_gguf_fit(size_gb, self._sys_vram_gb, self._sys_ram_gb)
+        if fit == "TOO BIG" and not messagebox.askyesno(
+            "Model Larger Than RAM/VRAM",
+            f"{label} ({size_gb:.1f} GB) is rated '{fit}' for your system. Download anyway?",
+        ):
+            return
+        models_dir = self.workspace / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        first_path = models_dir / Path(parts[0][0]).name
+        self.hf_status_var.set(f"Downloading {label} ({size_gb:.1f} GB)...")
+
+        def worker() -> None:
+            try:
+                for idx, (part_fn, part_url) in enumerate(parts, 1):
+                    out_path = models_dir / Path(part_fn).name
+                    req = urllib.request.Request(part_url, headers={"User-Agent": "localcode-gui/1.0"})
+                    with urllib.request.urlopen(req, timeout=600) as r, open(out_path, "wb") as f:
+                        total = int(r.headers.get("Content-Length") or 0)
+                        done = 0
+                        last_pct = -1
+                        while True:
+                            chunk = r.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            done += len(chunk)
+                            if total > 0:
+                                pct = int(done * 100 / total)
+                                if pct >= last_pct + 2:
+                                    last_pct = pct
+                                    self.ui_queue.put(
+                                        (
+                                            "hf_status",
+                                            f"Part {idx}/{len(parts)} ({out_path.name}): {pct}% ({done // (1024*1024)} MB)",
+                                        )
+                                    )
+                self.config.gguf_path = str(first_path)
+                self.config.backend = "llama_server"
+                self.config.save_global()
+                self.ui_queue.put(("hf_status", f"Ready! Saved default: {first_path.name}"))
+                self.ui_queue.put(("refresh_env", None))
+            except Exception as e:
+                self.ui_queue.put(("hf_status", f"Download failed: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    # ---------------- Helpers ----------------
+
+    def _append_chat(self, text: str, tag: str = "assistant") -> None:
+        self.chat_log.configure(state=tk.NORMAL)
+        self.chat_log.insert(tk.END, text, tag)
+        self.chat_log.see(tk.END)
+        self.chat_log.configure(state=tk.DISABLED)
+
+    def _append_setup_log(self, text: str) -> None:
+        self.setup_log.configure(state=tk.NORMAL)
+        self.setup_log.insert(tk.END, text + "\n")
+        self.setup_log.see(tk.END)
+        self.setup_log.configure(state=tk.DISABLED)
+
+    def _update_status_bar(self) -> None:
+        st = self.model_manager.status_summary()
+        ctx_stats = self.agent.context.usage_stats(self.agent.messages, tools=TOOL_SCHEMAS)
+        self.status_var.set(
+            f"Backend: {st['backend']}  |  Model: {st['model']}  |  "
+            f"ctx: {ctx_stats['estimated_tokens']}/{st['ctx_size']} ({ctx_stats['usage_pct']}%)  |  RAM={st['ram_mb']} MB"
+        )
+
+    def _poll_vram_async(self) -> None:
+        def worker() -> None:
+            res = detect_vram_usage()
+            self.ui_queue.put(("vram_update", res))
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(3000, self._poll_vram_async)
+
+    def _refresh_env_and_models_async(self) -> None:
+        self._load_config_form(self.config.active_model_key())
+        self._update_status_bar()
+
+        def worker() -> None:
+            gpu_name, vram_gb, cuda_ver, ram_gb = detect_system_specs()
+            llama = find_llama_server_path()
+            ollama_bin = shutil.which("ollama")
+            ollamas = list_ollama_models() if ollama_bin else []
+            ggufs_raw = find_gguf_files(self.config.extra_model_dirs, self.workspace)
+            ggufs = [(g, _gguf_total_gb(g)) for g in ggufs_raw]
+            self.ui_queue.put(
+                (
+                    "env_and_models_ready",
+                    (gpu_name, vram_gb, cuda_ver, ram_gb, llama, ollama_bin, ollamas, ggufs),
+                )
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _refresh_env_status(self) -> None:
+        self._refresh_env_and_models_async()
+
+    def _refresh_model_list(self) -> None:
+        self._refresh_env_and_models_async()
+
+    def _apply_env_and_models(
+        self,
+        gpu_name: str,
+        vram_gb: float,
+        cuda_ver: str,
+        ram_gb: float,
+        llama: str | None,
+        ollama_bin: str | None,
+        ollamas: list[dict[str, Any]],
+        ggufs: list[tuple[Path, float]],
+    ) -> None:
+        self._sys_vram_gb = vram_gb
+        self._sys_ram_gb = ram_gb
+        rec_max = f"up to {max(2.0, vram_gb - 1.5):.1f} GB (100% VRAM)" if vram_gb >= 4.0 else f"up to {ram_gb * 0.6:.1f} GB (CPU/RAM)"
+        self.spec_var.set(
+            f"GPU: {gpu_name} ({vram_gb:.1f} GB VRAM)  |  System RAM: {ram_gb:.1f} GB  →  Recommended GGUF size: {rec_max}"
+        )
+        self.env_labels["gpu"].set(f"{gpu_name}" + (f" (CUDA {cuda_ver})" if cuda_ver else ""))
+        self.env_labels["llama"].set(llama or "NOT FOUND — click 'Install / Update CUDA llama-server'")
+        self.env_labels["ollama"].set(
+            f"{ollama_bin} ({len(ollamas)} models)" if ollama_bin else "Not installed"
+        )
+        self.env_labels["models"].set(f"{len(ggufs)} .gguf file(s) found" if ggufs else "None found yet")
+        self._update_status_bar()
+
+        self.model_listbox.delete(0, tk.END)
+        self._model_choices.clear()
+        for g, sz_gb in ggufs:
+            label = f"[GGUF] {g.name} ({sz_gb:.1f} GB)" if sz_gb > 0 else f"[GGUF] {g.name}"
+            self._model_choices.append((label, str(g)))
+            self.model_listbox.insert(tk.END, label)
+        for m in ollamas:
+            name = m.get("name", "")
+            if name:
+                sz_gb = (m.get("size") or 0) / (1024**3)
+                label = f"[Ollama] {name} ({sz_gb:.1f} GB)" if sz_gb > 0 else f"[Ollama] {name}"
+                self._model_choices.append((label, name))
+                self.model_listbox.insert(tk.END, label)
+
+    def _load_config_form(self, model_id: str) -> None:
+        key = canonical_model_key(model_id) or "default"
+        self.editing_model_var.set(key)
+        effective = self.config.get_effective_model_settings(key if key != "default" else None)
+        for k, (val, src) in effective.items():
+            if k in self._setting_vars:
+                self._setting_vars[k].set(str(val))
+                lbl = self._setting_sources[k]
+                lbl.configure(
+                    text="custom" if src == "model" else src,
+                    fg="#7ee787" if src == "model" else ("#d29922" if src == "cli" else "#8b949e"),
+                )
+
+    def _selected_choice(self) -> str | None:
+        sel = self.model_listbox.curselection()
+        if not sel:
+            return None
+        return self._model_choices[sel[0]][1]
+
+    def _on_model_select(self, _evt: Any) -> None:
+        choice = self._selected_choice()
+        if choice:
+            self._load_config_form(choice)
+
+    def _save_model_form(self) -> None:
+        mkey = self.editing_model_var.get().strip()
+        if not mkey or mkey == "default":
+            messagebox.showwarning("No Model", "Select a model first (or load a model).")
+            return
+        from .config import _parse_typed_value
+
+        prev_effective = {k: v for k, (v, _s) in self.config.get_effective_model_settings(mkey).items()}
+        changed_server = False
+        for k, var in self._setting_vars.items():
+            typ = MODEL_OVERRIDABLE_FIELDS[k]
+            try:
+                parsed = _parse_typed_value(var.get(), typ)
+            except ValueError as e:
+                messagebox.showerror("Invalid Setting", f"{k}: {e}")
+                return
+            base_val = self.config._base_defaults.get(k, getattr(self.config, k))
+            if parsed == base_val:
+                if k in self.config.model_configs.get(mkey, {}):
+                    self.config.reset_model_settings(mkey, k)
+            else:
+                ok, msg = self.config.set_model_setting(mkey, k, var.get())
+                if not ok:
+                    messagebox.showerror("Invalid Setting", msg)
+                    return
+            if k in {"ctx_size", "gpu_layers", "threads", "llama_server_port"} and parsed != prev_effective.get(k):
+                changed_server = True
+        self._load_config_form(mkey)
+        self._update_status_bar()
+        if (
+            changed_server
+            and mkey == self.config.active_model_key()
+            and self.model_manager.active_backend == "llama_server"
+            and self.config.gguf_path
+        ):
+            if messagebox.askyesno("Reload Model?", "Server settings changed. Reload llama-server now to apply?"):
+                self._load_gguf_async(Path(self.config.gguf_path))
+        else:
+            messagebox.showinfo("Saved", f"Saved per-model config for `{mkey}`.")
+
+    def _reset_model_form(self) -> None:
+        mkey = self.editing_model_var.get().strip()
+        if not mkey or mkey == "default":
+            return
+        ok, msg = self.config.reset_model_settings(mkey)
+        self._load_config_form(mkey)
+        self._update_status_bar()
+        messagebox.showinfo("Reset", msg if ok else "No overrides were set for this model.")
+
+    def _use_selected_model(self) -> None:
+        choice = self._selected_choice()
+        if not choice:
+            messagebox.showwarning("Select Model", "Select a model from the list first.")
+            return
+        if choice.lower().endswith(".gguf"):
+            self.config.gguf_path = choice
+            self.config.backend = "llama_server"
+            self.config.save_global()
+            self._load_gguf_async(Path(choice))
+        else:
+            self._connect_ollama_async(choice)
+
+    def _set_selected_default(self) -> None:
+        choice = self._selected_choice()
+        if not choice:
+            return
+        if choice.lower().endswith(".gguf"):
+            self.config.gguf_path = choice
+            self.config.backend = "llama_server"
+        else:
+            self.config.model = choice
+            self.config.gguf_path = ""
+            self.config.backend = "ollama"
+        self.config.save_global()
+        self._load_config_form(choice)
+        messagebox.showinfo("Default Updated", f"Default model set to `{canonical_model_key(choice)}`.")
+
+    def _browse_gguf(self) -> None:
+        path = filedialog.askopenfilename(title="Select GGUF Model", filetypes=[("GGUF files", "*.gguf"), ("All files", "*.*")])
+        if path:
+            self.config.gguf_path = path
+            self.config.backend = "llama_server"
+            self.config.save_global()
+            self._refresh_model_list()
+            self._load_config_form(path)
+            self._load_gguf_async(Path(path))
+
+    def _make_agent(self) -> LocalAgent:
+        return LocalAgent(
+            self.workspace,
+            self.config,
+            self.model_manager,
+            self.console,
+            confirm_fn=self._gui_confirm,
+            on_token_cb=lambda tok: self.ui_queue.put(("chat_token", tok)),
+            on_reasoning_cb=lambda rtok: self.ui_queue.put(("chat_think", rtok)),
+            on_tool_cb=lambda name, args: self.ui_queue.put(("chat_tool", (name, args))),
+            on_status_cb=lambda st: self.ui_queue.put(("chat_status", st)),
+        )
+
+    def _gui_confirm(self, title: str, preview: str) -> bool:
+        ev = threading.Event()
+        result = {"ok": False}
+        self.ui_queue.put(("confirm_action", (title, preview, result, ev)))
+        ev.wait()
+        return result["ok"]
+
+    def _switch_workspace(self, target: Path) -> None:
+        resolved = target.expanduser().resolve()
+        if not resolved.is_dir():
+            messagebox.showwarning("Workspace Missing", f"Folder not found: {resolved}")
+            return
+        self.workspace = resolved
+        self.ws_var.set(str(self.workspace))
+        self.config.record_workspace(self.workspace)
+        self.ws_combo.configure(values=list(dict.fromkeys([str(self.workspace), *self.config.recent_workspaces])))
+        self.model_manager.workspace = self.workspace
+        self.agent = self._make_agent()
+        self.chat_log.configure(state=tk.NORMAL)
+        self.chat_log.delete("1.0", tk.END)
+        self.chat_log.configure(state=tk.DISABLED)
+        self._append_chat(f"Workspace switched to {self.workspace} (new conversation started).\n", "sys")
+        self._update_status_bar()
+        self._refresh_ws_files_async()
+
+    def _choose_workspace(self) -> None:
+        d = filedialog.askdirectory(title="Select Workspace Folder", initialdir=str(self.workspace))
+        if d:
+            self._switch_workspace(Path(d))
+
+    def _open_workspace_folder(self) -> None:
+        try:
+            if os.name == "nt":
+                os.startfile(str(self.workspace))  # type: ignore[attr-defined]
+        except Exception as e:
+            messagebox.showerror("Open Folder", str(e))
+
+    def _refresh_ws_files_async(self) -> None:
+        ws = self.workspace
+
+        def worker() -> None:
+            found: list[Path] = []
+            for dirpath, dirnames, filenames in os.walk(ws):
+                dirnames[:] = sorted(d for d in dirnames if d not in IGNORE_DIRS)
+                for fn in sorted(filenames):
+                    found.append(Path(dirpath) / fn)
+                    if len(found) >= 400:
+                        break
+                if len(found) >= 400:
+                    break
+            self.ui_queue.put(("ws_files_ready", found))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _filter_ws_files(self) -> None:
+        q = self.ws_filter_var.get().strip().lower()
+        self.ws_file_list.delete(0, tk.END)
+        self._ws_filtered_files: list[Path] = []
+        for p in getattr(self, "_ws_all_files", []):
+            try:
+                rel = str(p.relative_to(self.workspace))
+            except ValueError:
+                rel = str(p)
+            if not q or q in rel.lower():
+                self._ws_filtered_files.append(p)
+                self.ws_file_list.insert(tk.END, rel)
+
+    def _attach_ws_selected(self) -> None:
+        sel = self.ws_file_list.curselection()
+        if not sel:
+            return
+        path = self._ws_filtered_files[sel[0]]
+        if path.is_file() and path not in self._attachments:
+            self._attachments.append(path)
+            self._refresh_attachments_bar()
+
+    def _compact_now(self) -> None:
+        if self._busy:
+            return
+        res = self.agent.context.maybe_compact(
+            self.agent.messages, self.model_manager, force=True, tools=TOOL_SCHEMAS
+        )
+        self._update_status_bar()
+        if res.compacted:
+            self._append_chat(
+                f"Compacted {res.summarized_messages} items: {res.before_tokens} -> {res.after_tokens} est. tokens.\n",
+                "sys",
+            )
+        else:
+            self._append_chat("Nothing to compact yet.\n", "sys")
+
+    def _open_memory_dialog(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title(f"Persistent Memory — {self.workspace.name}")
+        win.geometry("620x420")
+        win.configure(bg="#14171d")
+        txt = scrolledtext.ScrolledText(win, wrap=tk.WORD, bg="#0d1117", fg="#e6edf3", font=("Consolas", 9))
+        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=(10, 6))
+        txt.insert("1.0", self.agent.memory.read("all") or "(empty)")
+        txt.configure(state=tk.DISABLED)
+
+        row = ttk.Frame(win, padding=(10, 0, 10, 10))
+        row.pack(fill=tk.X)
+        note_var = tk.StringVar()
+        ttk.Entry(row, textvariable=note_var).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        def add_note() -> None:
+            n = note_var.get().strip()
+            if not n:
+                return
+            self.agent.memory.append(n, scope="project")
+            self.agent.refresh_system_prompt()
+            note_var.set("")
+            txt.configure(state=tk.NORMAL)
+            txt.delete("1.0", tk.END)
+            txt.insert("1.0", self.agent.memory.read("all") or "(empty)")
+            txt.configure(state=tk.DISABLED)
+
+        def clear_proj() -> None:
+            self.agent.memory.clear("project")
+            self.agent.refresh_system_prompt()
+            txt.configure(state=tk.NORMAL)
+            txt.delete("1.0", tk.END)
+            txt.insert("1.0", self.agent.memory.read("all") or "(empty)")
+            txt.configure(state=tk.DISABLED)
+
+        ttk.Button(row, text="Add Project Note", style="Accent.TButton", command=add_note).pack(side=tk.LEFT)
+        ttk.Button(row, text="Clear Project", command=clear_proj).pack(side=tk.LEFT, padx=(6, 0))
+
+    def _toggle_auto(self) -> None:
+        self.config.auto_approve = self.auto_var.get()
+
+    def _clear_chat(self) -> None:
+        self.agent.reset_conversation()
+        self.chat_log.configure(state=tk.NORMAL)
+        self.chat_log.delete("1.0", tk.END)
+        self.chat_log.configure(state=tk.DISABLED)
+
+    def _load_active_model(self) -> None:
+        if self.config.gguf_path:
+            self._load_gguf_async(Path(self.config.gguf_path))
+        else:
+            def worker() -> None:
+                ok, msg = self.model_manager.auto_connect()
+                self.ui_queue.put(("model_loaded", (ok, msg)))
+
+            self._append_chat("Connecting to local model...\n", "sys")
+            threading.Thread(target=worker, daemon=True).start()
+
+    def _load_gguf_async(self, path: Path) -> None:
+        self._append_chat(f"Loading `{path.name}` via llama-server...\n", "sys")
+
+        def worker() -> None:
+            ok, msg = self.model_manager.load_gguf(path)
+            self.ui_queue.put(("model_loaded", (ok, msg)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _connect_ollama_async(self, model_name: str) -> None:
+        def worker() -> None:
+            ok, msg = self.model_manager.connect_ollama(model_name)
+            self.ui_queue.put(("model_loaded", (ok, msg)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _unload_model(self) -> None:
+        msg = self.model_manager.unload()
+        self._update_status_bar()
+        self._append_chat(msg + "\n", "sys")
+
+    def _attach_files(self) -> None:
+        paths = filedialog.askopenfilenames(
+            title="Attach Files, Images, or Screenshots",
+            initialdir=str(self.workspace),
+            filetypes=[
+                ("All supported", "*.png *.jpg *.jpeg *.webp *.gif *.bmp *.py *.js *.ts *.tsx *.json *.md *.txt *.log *.gd *.cs *.cpp *.h *.rs *.html *.css *.yaml *.yml *.toml"),
+                ("Images & Screenshots", "*.png *.jpg *.jpeg *.webp *.gif *.bmp"),
+                ("All files", "*.*"),
+            ],
+        )
+        for p in paths:
+            path = Path(p)
+            if path.is_file() and path not in self._attachments:
+                self._attachments.append(path)
+        self._refresh_attachments_bar()
+
+    def _refresh_attachments_bar(self) -> None:
+        if not self._attachments:
+            self.attach_var.set("")
+            self.clear_attach_btn.pack_forget()
+        else:
+            names = ", ".join(p.name for p in self._attachments)
+            self.attach_var.set(f"Attached ({len(self._attachments)}): {names}")
+            self.clear_attach_btn.pack(side=tk.RIGHT)
+
+    def _clear_attachments(self) -> None:
+        self._attachments.clear()
+        self._refresh_attachments_bar()
+
+    def _save_clipboard_image_if_any(self) -> Path | None:
+        if os.name != "nt":
+            return None
+        attach_dir = GLOBAL_DIR / "attachments"
+        attach_dir.mkdir(parents=True, exist_ok=True)
+        out = attach_dir / f"clipboard_{int(time.time() * 1000)}.png"
+        ps = (
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; "
+            "$img=[System.Windows.Forms.Clipboard]::GetImage(); "
+            f"if($img){{$img.Save('{str(out)}',[System.Drawing.Imaging.ImageFormat]::Png); 'OK'}}"
+        )
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-Command", ps],
+                capture_output=True,
+                text=True,
+                timeout=4,
+                creationflags=_no_window_flags(),
+            )
+            if "OK" in (res.stdout or "") and out.is_file():
+                return out
+        except Exception:
+            pass
+        return None
+
+    def _paste_clipboard_image(self) -> None:
+        img_path = self._save_clipboard_image_if_any()
+        if img_path:
+            self._attachments.append(img_path)
+            self._refresh_attachments_bar()
+        else:
+            messagebox.showinfo("No Image in Clipboard", "Clipboard does not contain an image/screenshot.")
+
+    def _on_ctrl_v(self, _evt: Any) -> str | None:
+        try:
+            self.root.clipboard_get()
+            return None  # clipboard has text; let default Entry paste handle it
+        except tk.TclError:
+            img_path = self._save_clipboard_image_if_any()
+            if img_path:
+                self._attachments.append(img_path)
+                self._refresh_attachments_bar()
+                return "break"
+        return None
+
+    def _try_enable_dnd(self) -> None:
+        try:
+            from tkinterdnd2 import DND_FILES  # type: ignore
+
+            for widget in (self.chat_log, self.prompt_entry):
+                widget.drop_target_register(DND_FILES)
+                widget.dnd_bind("<<Drop>>", self._on_drop_files)
+        except Exception:
+            pass
+
+    def _on_drop_files(self, evt: Any) -> None:
+        raw = getattr(evt, "data", "") or ""
+        for p in self.root.tk.splitlist(raw):
+            path = Path(p)
+            if path.is_file() and path not in self._attachments:
+                self._attachments.append(path)
+        self._refresh_attachments_bar()
+
+    def _history_up(self, _evt: Any) -> str:
+        if not self._prompt_history:
+            return "break"
+        if self._history_idx == -1:
+            self._history_idx = len(self._prompt_history) - 1
+        elif self._history_idx > 0:
+            self._history_idx -= 1
+        self.prompt_entry.delete(0, tk.END)
+        self.prompt_entry.insert(0, self._prompt_history[self._history_idx])
+        return "break"
+
+    def _history_down(self, _evt: Any) -> str:
+        if not self._prompt_history or self._history_idx == -1:
+            return "break"
+        if self._history_idx < len(self._prompt_history) - 1:
+            self._history_idx += 1
+            self.prompt_entry.delete(0, tk.END)
+            self.prompt_entry.insert(0, self._prompt_history[self._history_idx])
+        else:
+            self._history_idx = -1
+            self.prompt_entry.delete(0, tk.END)
+        return "break"
+
+    def _copy_last_reply(self) -> None:
+        if not self._last_reply:
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(self._last_reply)
+        self.activity_var.set("Copied last reply to clipboard.")
+
+    def _build_user_payload(self, text: str) -> str | list[dict[str, Any]]:
+        if not self._attachments:
+            return text
+        image_exts = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+        text_blocks: list[str] = [text] if text else []
+        image_parts: list[dict[str, Any]] = []
+        for path in self._attachments:
+            if path.suffix.lower() in image_exts:
+                mime, _ = mimetypes.guess_type(path.name)
+                mime = mime or "image/png"
+                b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+                image_parts.append({"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}})
+                text_blocks.append(f"[Attached image: {path}]")
+            else:
+                try:
+                    raw = path.read_text(encoding="utf-8", errors="replace")
+                    if len(raw) > 24000:
+                        raw = raw[:24000] + "\n... [truncated]"
+                    text_blocks.append(f"\n--- Attached file: {path} ---\n{raw}\n--- End of {path.name} ---")
+                except OSError as e:
+                    text_blocks.append(f"[Could not read attached file {path}: {e}]")
+        combined_text = "\n".join(text_blocks).strip() or "Please inspect the attached item(s)."
+        if image_parts:
+            return [{"type": "text", "text": combined_text}, *image_parts]
+        return combined_text
+
+    def _stop_generation(self) -> None:
+        if not self._busy:
+            return
+        self.agent.request_stop()
+        self._activity_text = "Stopping..."
+        self.stop_btn.configure(state=tk.DISABLED)
+
+    def _send_prompt(self) -> None:
+        text = self.prompt_entry.get().strip()
+        if self._busy:
+            if not text:
+                return
+            self._prompt_history.append(text)
+            self._history_idx = -1
+            self.prompt_entry.delete(0, tk.END)
+            self.agent.inject_user_note(text)
+            self._append_chat(f"\nyou (update)> {text}\n", "user")
+            self._activity_text = "Queued update for next step..."
+            return
+        if not text and not self._attachments:
+            return
+        if not self.model_manager.is_connected():
+            messagebox.showwarning("No Model Loaded", "Click 'Load Active Model' or select a model first.")
+            return
+        if text:
+            self._prompt_history.append(text)
+        self._history_idx = -1
+        payload = self._build_user_payload(text)
+        att_names = [p.name for p in self._attachments]
+        self._clear_attachments()
+
+        self.prompt_entry.delete(0, tk.END)
+        shown = text + (f"  [+{len(att_names)} attached: {', '.join(att_names)}]" if att_names else "")
+        self._append_chat(f"\nyou> {shown}\n", "user")
+        self._busy = True
+        self._busy_started_at = time.time()
+        self._activity_text = "Sending to model..."
+        self.activity_var.set("Working (0s) — Sending to model...")
+        self._stream_started = False
+        self._think_started = False
+        self.send_btn.configure(text="Update")
+        self.stop_btn.configure(state=tk.NORMAL)
+
+        def worker() -> None:
+            try:
+                reply = self.agent.run_turn(payload)
+                self.ui_queue.put(("chat_done", (True, reply)))
+            except Exception as e:
+                self.ui_queue.put(("chat_done", (False, str(e))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _install_cuda_llama_server(self) -> None:
+        self._append_setup_log("Installing CUDA 13.5 llama-server (b13494) into ~/.localcode/llama-cuda ...")
+
+        def worker() -> None:
+            try:
+                import io
+
+                dest = GLOBAL_DIR / "llama-cuda"
+                dest.mkdir(parents=True, exist_ok=True)
+                urls = [
+                    "https://github.com/ggml-org/llama.cpp/releases/download/b13494/llama-b13494-bin-win-cuda-13.5-x64.zip",
+                    "https://github.com/ggml-org/llama.cpp/releases/download/b13494/cudart-llama-bin-win-cuda-13.5-x64.zip",
+                ]
+                for url in urls:
+                    name = url.rsplit("/", 1)[-1]
+                    self.ui_queue.put(("setup_log", f"Downloading {name}..."))
+                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=300) as r:
+                        data = r.read()
+                    self.ui_queue.put(("setup_log", f"Extracting {name}..."))
+                    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+                        zf.extractall(dest)
+                self.ui_queue.put(("setup_log", "Done! CUDA llama-server installed."))
+                self.ui_queue.put(("refresh_env", None))
+            except Exception as e:
+                self.ui_queue.put(("setup_log", f"Install failed: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _install_ollama(self) -> None:
+        self._append_setup_log("Running: winget install Ollama.Ollama ...")
+
+        def worker() -> None:
+            try:
+                res = subprocess.run(
+                    [
+                        "winget",
+                        "install",
+                        "Ollama.Ollama",
+                        "--accept-package-agreements",
+                        "--accept-source-agreements",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    creationflags=_no_window_flags(),
+                )
+                self.ui_queue.put(("setup_log", res.stdout or res.stderr or f"Exited {res.returncode}"))
+                self.ui_queue.put(("refresh_env", None))
+            except Exception as e:
+                self.ui_queue.put(("setup_log", f"winget error: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _download_selected(self) -> None:
+        label = self.dl_choice_var.get()
+        match = next((m for m in RECOMMENDED_MODELS if m[0] == label), None)
+        if not match:
+            return
+        _, filename, url = match
+        models_dir = self.workspace / "models"
+        models_dir.mkdir(parents=True, exist_ok=True)
+        out_path = models_dir / filename
+        self._append_setup_log(f"Downloading {filename} -> {out_path} ...")
+
+        def worker() -> None:
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                with urllib.request.urlopen(req, timeout=600) as r, open(out_path, "wb") as f:
+                    total = int(r.headers.get("Content-Length") or 0)
+                    done = 0
+                    last_pct = -1
+                    while True:
+                        chunk = r.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk)
+                        done += len(chunk)
+                        if total > 0:
+                            pct = int(done * 100 / total)
+                            if pct >= last_pct + 10:
+                                last_pct = pct
+                                self.ui_queue.put(("setup_log", f"  {filename}: {pct}% ({done // (1024*1024)} MB)"))
+                self.config.gguf_path = str(out_path)
+                self.config.backend = "llama_server"
+                self.config.save_global()
+                self.ui_queue.put(("setup_log", f"Downloaded & set as default: {out_path}"))
+                self.ui_queue.put(("refresh_env", None))
+            except Exception as e:
+                self.ui_queue.put(("setup_log", f"Download error: {e}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _poll_queue(self) -> None:
+        try:
+            while True:
+                kind, payload = self.ui_queue.get_nowait()
+                if kind == "model_loaded":
+                    ok, msg = payload
+                    self._update_status_bar()
+                    self._load_config_form(self.config.active_model_key())
+                    self._append_chat(msg + "\n", "sys" if ok else "err")
+                    if not ok:
+                        messagebox.showerror("Model Load Failed", msg, parent=self.root)
+                elif kind == "chat_status":
+                    self._activity_text = payload
+                elif kind == "chat_think":
+                    if not self._think_started:
+                        self._think_started = True
+                        self._append_chat("thinking: ", "think")
+                    self._append_chat(payload, "think")
+                elif kind == "chat_token":
+                    if self._think_started:
+                        self._append_chat("\n", "think")
+                        self._think_started = False
+                    if not self._stream_started:
+                        self._stream_started = True
+                        self._append_chat("localcode> ", "assistant")
+                    self._append_chat(payload, "assistant")
+                elif kind == "chat_tool":
+                    import json
+
+                    name, args = payload
+                    if self._think_started:
+                        self._append_chat("\n", "think")
+                        self._think_started = False
+                    if self._stream_started:
+                        self._append_chat("\n", "assistant")
+                        self._stream_started = False
+                    self._append_chat(f"  -> tool: {name}({json.dumps(args)[:240]})\n", "sys")
+                elif kind == "confirm_action":
+                    title, preview, result, ev = payload
+                    self._activity_text = f"Waiting for approval: {title}"
+                    snippet = preview if len(preview) <= 800 else preview[:800] + "\n..."
+                    result["ok"] = messagebox.askyesno(
+                        title,
+                        f"{snippet}\n\nAllow this action?",
+                        parent=self.root,
+                    )
+                    ev.set()
+                elif kind == "ws_files_ready":
+                    self._ws_all_files = payload
+                    self._filter_ws_files()
+                elif kind == "chat_done":
+                    ok, body = payload
+                    self._busy = False
+                    self._activity_text = "Idle"
+                    self.activity_var.set("Idle")
+                    self.send_btn.configure(text="Send", state=tk.NORMAL)
+                    self.stop_btn.configure(state=tk.DISABLED)
+                    self._update_status_bar()
+                    if self._think_started:
+                        self._append_chat("\n", "think")
+                        self._think_started = False
+                    if ok:
+                        self._last_reply = body or ""
+                        if self._stream_started:
+                            self._append_chat("\n", "assistant")
+                        elif body:
+                            self._append_chat(f"localcode> {body}\n", "assistant")
+                    else:
+                        self._append_chat(f"\nError: {body}\n", "err")
+                    self._stream_started = False
+                elif kind == "setup_log":
+                    self._append_setup_log(payload)
+                elif kind == "hf_status":
+                    self.hf_status_var.set(payload)
+                elif kind == "hf_repos":
+                    ok, data = payload
+                    self.hf_repo_list.delete(0, tk.END)
+                    if ok:
+                        self._hf_repos = data
+                        for r in data:
+                            self.hf_repo_list.insert(tk.END, f"{r['id']}  (↓ {r['downloads']:,})")
+                        self.hf_status_var.set(f"Found {len(data)} GGUF repositories.")
+                    else:
+                        self.hf_status_var.set(f"Search error: {data}")
+                elif kind == "hf_files":
+                    ok, data = payload
+                    self.hf_file_list.delete(0, tk.END)
+                    if ok:
+                        repo_id, files = data
+                        self._hf_files = files
+                        for item in files:
+                            sz_gb = item["size_gb"]
+                            fit = classify_gguf_fit(sz_gb, self._sys_vram_gb, self._sys_ram_gb)
+                            self.hf_file_list.insert(tk.END, f"[{fit}]  {sz_gb:5.2f} GB  {item['label']}")
+                        self.hf_status_var.set(f"{repo_id}: {len(files)} GGUF option(s).")
+                    else:
+                        self.hf_status_var.set(f"Repo error: {data}")
+                elif kind == "env_and_models_ready":
+                    self._apply_env_and_models(*payload)
+                elif kind == "vram_update":
+                    if payload is None:
+                        self.vram_var.set("VRAM: no NVIDIA GPU detected")
+                        self.vram_label.configure(fg="#8b949e")
+                    else:
+                        used_gb, total_gb, util = payload
+                        pct = (used_gb / total_gb * 100.0) if total_gb > 0 else 0.0
+                        spilling = pct >= 92.0 or (self._busy and pct >= 88.0 and util <= 20)
+                        if spilling:
+                            self.vram_var.set(
+                                f"WARNING: VRAM {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%) | GPU {util}% — "
+                                "possible RAM spillover / slowdown! Lower ctx_size or use a smaller quant."
+                            )
+                            self.vram_label.configure(fg="#ff7b72")
+                        elif pct >= 80.0:
+                            self.vram_var.set(f"VRAM: {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%) | GPU: {util}%")
+                            self.vram_label.configure(fg="#d29922")
+                        else:
+                            self.vram_var.set(f"VRAM: {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%) | GPU: {util}%")
+                            self.vram_label.configure(fg="#7ee787")
+                elif kind == "refresh_env":
+                    self._refresh_env_and_models_async()
+        except queue.Empty:
+            pass
+        if self._busy:
+            elapsed = int(time.time() - self._busy_started_at)
+            self.activity_var.set(f"Working ({elapsed}s) — {self._activity_text}")
+        self.root.after(100, self._poll_queue)
+
+    def _on_close(self) -> None:
+        if self.config.auto_unload_on_exit:
+            self.model_manager.unload()
+        self.root.destroy()
+
+
+def main(workspace: Path | None = None) -> int:
+    root = tk.Tk()
+    LocalCodeGUI(root, workspace or Path.cwd())
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

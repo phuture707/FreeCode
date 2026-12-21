@@ -1,0 +1,266 @@
+"""Core agent loop connecting the local model, context manager, and local file tools."""
+
+from __future__ import annotations
+
+import json
+import platform
+import threading
+from pathlib import Path
+from typing import Any, Callable
+
+from rich.console import Console
+from rich.panel import Panel
+from rich.syntax import Syntax
+
+from .config import Config
+from .memory import ContextManager, PersistentMemory
+from .model_manager import GenerationCancelled, ModelManager
+from .tools import TOOL_SCHEMAS, ToolExecutor
+
+
+def build_system_prompt(workspace: Path, memory: PersistentMemory) -> str:
+    mem_block = memory.format_for_system_prompt()
+    return (
+        "You are localcode, a local-first AI assistant for coding and general local file tasks.\n"
+        f"Workspace: {workspace}\n"
+        f"OS: {platform.system()} {platform.release()}\n\n"
+        "Guidelines:\n"
+        "- Always read files with `read_file` before editing them.\n"
+        "- Prefer `edit_file` for targeted changes to existing files and `write_file` for new files.\n"
+        "- Keep each `write_file` / `edit_file` call concise (under ~100 lines); for larger files, write part 1 and use `write_file(..., append=true)` or `edit_file` in small chunks.\n"
+        "- Use `grep_search`, `find_files`, and `list_dir` to explore before making assumptions.\n"
+        "- Use `run_command` to run tests, linters, or builds when verifying changes.\n"
+        "- Use `memory_write` to save important project conventions or user preferences across sessions.\n"
+        "- Be concise, accurate, and report only file paths, symbols, and outputs you actually observed."
+        f"{mem_block}"
+    )
+
+
+class LocalAgent:
+    """Stateful conversational coding & file agent."""
+
+    def __init__(
+        self,
+        workspace: Path,
+        config: Config,
+        model_manager: ModelManager,
+        console: Console,
+        confirm_fn: Callable[[str, str], bool] | None = None,
+        on_token_cb: Callable[[str], None] | None = None,
+        on_reasoning_cb: Callable[[str], None] | None = None,
+        on_tool_cb: Callable[[str, dict[str, Any]], None] | None = None,
+        on_status_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        self.workspace = workspace.resolve()
+        self.config = config
+        self.model_manager = model_manager
+        self.console = console
+        self.on_token_cb = on_token_cb
+        self.on_reasoning_cb = on_reasoning_cb
+        self.on_tool_cb = on_tool_cb
+        self.on_status_cb = on_status_cb
+        self.cancel_event = threading.Event()
+        self._steer_lock = threading.Lock()
+        self._steer_queue: list[str] = []
+        self.memory = PersistentMemory(self.workspace)
+        self.context = ContextManager(config)
+        self.tools = ToolExecutor(
+            workspace=self.workspace,
+            config=config,
+            memory=self.memory,
+            confirm_fn=confirm_fn or self._confirm_action,
+            cancel_event=self.cancel_event,
+        )
+        self.messages: list[dict[str, Any]] = []
+        self.reset_conversation()
+
+    def request_stop(self) -> None:
+        self.cancel_event.set()
+
+    def inject_user_note(self, note: str) -> None:
+        n = note.strip()
+        if n:
+            with self._steer_lock:
+                self._steer_queue.append(n)
+
+    def _drain_steer_notes(self) -> list[str]:
+        with self._steer_lock:
+            notes = list(self._steer_queue)
+            self._steer_queue.clear()
+        return notes
+
+    def reset_conversation(self) -> None:
+        self.messages = [
+            {"role": "system", "content": build_system_prompt(self.workspace, self.memory)}
+        ]
+
+    def refresh_system_prompt(self) -> None:
+        if self.messages and self.messages[0].get("role") == "system":
+            self.messages[0]["content"] = build_system_prompt(self.workspace, self.memory)
+
+    def _confirm_action(self, title: str, preview: str) -> bool:
+        self.console.print()
+        if preview.startswith("---") or preview.startswith("+++"):
+            renderable = Syntax(preview, "diff", theme="monokai", word_wrap=True)
+        else:
+            renderable = preview
+        self.console.print(Panel(renderable, title=f"[yellow]{title}[/yellow]", border_style="yellow"))
+        while True:
+            ans = self.console.input("[bold yellow]Allow? [y]es / [n]o / [a]lways: [/bold yellow]").strip().lower()
+            if ans in ("y", "yes", ""):
+                return True
+            if ans in ("n", "no"):
+                return False
+            if ans in ("a", "always"):
+                self.config.auto_approve = True
+                self.console.print("[dim]Auto-approve enabled for this session (/auto to toggle).[/dim]")
+                return True
+
+    def run_turn(self, user_input: str | list[dict[str, Any]]) -> str:
+        self.cancel_event.clear()
+        self._drain_steer_notes()
+        self.refresh_system_prompt()
+        self.messages.append({"role": "user", "content": user_input})
+
+        final_text = ""
+        tool_parse_retries = 0
+        for step in range(self.config.max_agent_steps):
+            if self.cancel_event.is_set():
+                return final_text or "Stopped by user."
+            for note in self._drain_steer_notes():
+                self.messages.append({"role": "user", "content": f"[User update]: {note}"})
+            comp = self.context.maybe_compact(
+                self.messages, self.model_manager, force=False, tools=TOOL_SCHEMAS
+            )
+            if comp.compacted:
+                self.console.print(
+                    f"[dim]Compacted {comp.summarized_messages} older items "
+                    f"({comp.before_tokens} -> {comp.after_tokens} est. tokens)[/dim]"
+                )
+
+            self.console.print()
+            self.console.print("[dim]Generating response...[/dim]", end="\r")
+            if self.on_status_cb:
+                self.on_status_cb("Waiting for model (prompt processing)...")
+            streamed_any = False
+            started_reasoning = False
+
+            def on_reasoning(rtok: str) -> None:
+                nonlocal started_reasoning
+                if not started_reasoning:
+                    started_reasoning = True
+                    self.console.print("[dim]thinking: ", end="")
+                    if self.on_status_cb:
+                        self.on_status_cb("Thinking...")
+                self.console.print(rtok, end="", style="dim", markup=False, highlight=False)
+                if self.on_reasoning_cb:
+                    self.on_reasoning_cb(rtok)
+
+            def on_tok(tok: str) -> None:
+                nonlocal streamed_any
+                if not streamed_any:
+                    streamed_any = True
+                    if started_reasoning:
+                        self.console.print()
+                    self.console.print("[bold cyan]localcode>[/bold cyan] ", end="")
+                    if self.on_status_cb:
+                        self.on_status_cb("Streaming response...")
+                self.console.print(tok, end="", markup=False, highlight=False)
+                if self.on_token_cb:
+                    self.on_token_cb(tok)
+
+            try:
+                resp = self.model_manager.chat_completion(
+                    self.messages,
+                    tools=TOOL_SCHEMAS,
+                    on_token=on_tok,
+                    on_reasoning=on_reasoning,
+                    cancel_event=self.cancel_event,
+                )
+            except GenerationCancelled:
+                return final_text or "Stopped by user."
+            except RuntimeError as e:
+                err_str = str(e)
+                if "exceed_context_size_error" in err_str:
+                    self.console.print("\n[yellow]Context limit reached; compacting history and retrying...[/yellow]")
+                    self.context.maybe_compact(
+                        self.messages, self.model_manager, force=True, tools=TOOL_SCHEMAS
+                    )
+                    self.context._trim_old_tool_outputs(self.messages, keep_last_tools=1)
+                    streamed_any = False
+                    started_reasoning = False
+                    resp = self.model_manager.chat_completion(
+                        self.messages,
+                        tools=TOOL_SCHEMAS,
+                        on_token=on_tok,
+                        on_reasoning=on_reasoning,
+                    )
+                elif "Failed to parse tool call arguments as JSON" in err_str and tool_parse_retries < 4:
+                    tool_parse_retries += 1
+                    if self.on_status_cb:
+                        self.on_status_cb(f"Tool-call JSON truncated; retrying smaller ({tool_parse_retries}/4)...")
+                    self.console.print(
+                        "\n[yellow]Model tool-call JSON was truncated or malformed; retrying with smaller chunks...[/yellow]"
+                    )
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "CRITICAL: Your previous `write_file` tool call was truncated mid-JSON and crashed the server. "
+                                "Do NOT write the whole file in one call! Write ONLY the first ~80 lines with `write_file`, "
+                                "then use `write_file` with `append=true` (or `edit_file`) to add the rest in small chunks."
+                            ),
+                        }
+                    )
+                    continue
+                else:
+                    raise
+            if streamed_any or started_reasoning:
+                self.console.print()
+            if not streamed_any and resp.content:
+                self.console.print("[bold cyan]localcode>[/bold cyan] ", end="")
+                self.console.print(resp.content, markup=False)
+
+            if resp.prompt_tokens:
+                self.context.last_reported_prompt_tokens = resp.prompt_tokens
+
+            assistant_msg: dict[str, Any] = {"role": "assistant", "content": resp.content or ""}
+            if resp.tool_calls:
+                assistant_msg["tool_calls"] = resp.tool_calls
+            self.messages.append(assistant_msg)
+            final_text = resp.content
+
+            if not resp.tool_calls:
+                break
+
+            for tc in resp.tool_calls:
+                fn = tc.get("function", {})
+                name = fn.get("name", "")
+                raw_args = fn.get("arguments", "{}")
+                try:
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                except json.JSONDecodeError:
+                    args = {}
+
+                self.console.print(f"[dim]  -> tool: {name}({json.dumps(args)[:120]})[/dim]")
+                if self.on_status_cb:
+                    detail = args.get("command") or args.get("path") or args.get("pattern") or ""
+                    detail_str = f": {str(detail)[:80]}" if detail else ""
+                    self.on_status_cb(f"Running {name}{detail_str}...")
+                if self.on_tool_cb:
+                    self.on_tool_cb(name, args)
+                result = self.tools.execute(name, args)
+                self.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": tc.get("id", "call_0"),
+                        "name": name,
+                        "content": result,
+                    }
+                )
+        else:
+            self.console.print(
+                f"[yellow]Reached max agent steps ({self.config.max_agent_steps}).[/yellow]"
+            )
+
+        return final_text
