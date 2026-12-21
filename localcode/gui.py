@@ -340,43 +340,38 @@ class LocalCodeGUI:
         self.ws_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
         self.ws_combo.bind("<<ComboboxSelected>>", lambda _e: self._switch_workspace(Path(self.ws_var.get())))
         ttk.Button(ws_bar, text="Browse...", command=self._choose_workspace).pack(side=tk.LEFT, padx=(0, 4))
-        ttk.Button(ws_bar, text="Open", command=self._open_workspace_folder).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(ws_bar, text="Memory", command=self._open_memory_dialog).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(ws_bar, text="Compact", command=self._compact_now).pack(side=tk.LEFT, padx=(0, 8))
         self.auto_var = tk.BooleanVar(value=self.config.auto_approve)
         ttk.Checkbutton(
             ws_bar, text="Auto-approve", variable=self.auto_var, command=self._toggle_auto
-        ).pack(side=tk.LEFT)
-
-        chat_paned = ttk.PanedWindow(self.tab_chat, orient=tk.HORIZONTAL)
-        chat_paned.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
-
-        ws_panel = ttk.Labelframe(chat_paned, text="Workspace Files", padding=6)
-        chat_paned.add(ws_panel, weight=1)
-        self._ws_all_files: list[Path] = []
-        self.ws_filter_var = tk.StringVar()
-        self.ws_filter_var.trace_add("write", lambda *_a: self._filter_ws_files())
-        ttk.Entry(ws_panel, textvariable=self.ws_filter_var).pack(fill=tk.X, pady=(0, 4))
-        self.ws_file_list = tk.Listbox(
-            ws_panel, bg="#0d1117", fg="#e6edf3", selectbackground="#2f81f7", font=("Consolas", 8), exportselection=False
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        self._side_visible = bool(self.config.ui_side_visible)
+        self.toggle_panel_btn = ttk.Button(
+            ws_bar,
+            text="Hide Panel" if self._side_visible else "Show Panel",
+            command=self._toggle_side_panel,
         )
-        self.ws_file_list.pack(fill=tk.BOTH, expand=True, pady=(0, 4))
-        self.ws_file_list.bind("<Double-Button-1>", lambda _e: self._attach_ws_selected())
-        ws_btns = ttk.Frame(ws_panel)
-        ws_btns.pack(fill=tk.X)
-        ttk.Button(ws_btns, text="+ Attach", command=self._attach_ws_selected).pack(side=tk.LEFT, fill=tk.X, expand=True)
-        ttk.Button(ws_btns, text="Refresh", command=self._refresh_ws_files_async).pack(side=tk.LEFT, padx=(4, 0))
+        self.toggle_panel_btn.pack(side=tk.LEFT)
 
-        chat_right = ttk.Frame(chat_paned)
-        chat_paned.add(chat_right, weight=4)
+        self.chat_paned = ttk.PanedWindow(self.tab_chat, orient=tk.HORIZONTAL)
+        self.chat_paned.pack(fill=tk.BOTH, expand=True, pady=(0, 8))
+
+        # Left/main pane: Chat conversation
+        chat_main = ttk.Frame(self.chat_paned)
+        self.chat_paned.add(chat_main, weight=3)
 
         self.chat_log = scrolledtext.ScrolledText(
-            chat_right,
+            chat_main,
             wrap=tk.WORD,
             bg="#0d1117",
             fg="#e6edf3",
             insertbackground="#e6edf3",
             font=("Consolas", 10),
+            padx=10,
+            pady=8,
+            relief=tk.FLAT,
+            borderwidth=0,
             state=tk.DISABLED,
         )
         self.chat_log.pack(fill=tk.BOTH, expand=True)
@@ -385,6 +380,109 @@ class LocalCodeGUI:
         self.chat_log.tag_configure("think", foreground="#8b949e", font=("Consolas", 9, "italic"))
         self.chat_log.tag_configure("sys", foreground="#8b949e")
         self.chat_log.tag_configure("err", foreground="#ff7b72")
+
+        # Right pane: Collapsible Side Panel (Terminal / Files / Activity)
+        self.side_panel = ttk.Frame(self.chat_paned)
+        self.side_nb = ttk.Notebook(self.side_panel)
+        self.side_nb.pack(fill=tk.BOTH, expand=True)
+
+        # Side Tab 1: Terminal output
+        self.side_tab_terminal = ttk.Frame(self.side_nb, padding=6)
+        self.side_nb.add(self.side_tab_terminal, text="Terminal")
+        term_bar = ttk.Frame(self.side_tab_terminal)
+        term_bar.pack(fill=tk.X, pady=(0, 4))
+        self.auto_open_term_var = tk.BooleanVar(value=bool(self.config.ui_auto_open_terminal))
+        ttk.Checkbutton(
+            term_bar,
+            text="Auto-open on command",
+            variable=self.auto_open_term_var,
+            command=self._toggle_auto_open_term,
+        ).pack(side=tk.LEFT)
+        ttk.Button(term_bar, text="Clear", command=self._clear_terminal).pack(side=tk.RIGHT)
+        self.term_log = scrolledtext.ScrolledText(
+            self.side_tab_terminal,
+            wrap=tk.WORD,
+            bg="#090c10",
+            fg="#c9d1d9",
+            insertbackground="#c9d1d9",
+            font=("Consolas", 9),
+            padx=8,
+            pady=6,
+            relief=tk.FLAT,
+            borderwidth=0,
+            state=tk.DISABLED,
+        )
+        self.term_log.pack(fill=tk.BOTH, expand=True)
+        self.term_log.tag_configure("cmd", foreground="#58a6ff", font=("Consolas", 9, "bold"))
+        self.term_log.tag_configure("out", foreground="#c9d1d9")
+        self.term_log.tag_configure("err", foreground="#ff7b72")
+        self.term_log.tag_configure("ok", foreground="#7ee787", font=("Consolas", 9, "bold"))
+        self.term_log.tag_configure("warn", foreground="#d29922", font=("Consolas", 9, "bold"))
+
+        # Side Tab 2: Files (Project Folder Explorer)
+        self.side_tab_files = ttk.Frame(self.side_nb, padding=6)
+        self.side_nb.add(self.side_tab_files, text="Files")
+        self._ws_all_files: list[Path] = []
+        self.ws_filter_var = tk.StringVar()
+        self.ws_filter_var.trace_add("write", lambda *_a: self._filter_ws_files())
+        filter_row = ttk.Frame(self.side_tab_files)
+        filter_row.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(filter_row, text="Filter:").pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Entry(filter_row, textvariable=self.ws_filter_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.ws_file_list = tk.Listbox(
+            self.side_tab_files,
+            bg="#090c10",
+            fg="#e6edf3",
+            selectbackground="#2f81f7",
+            font=("Consolas", 9),
+            relief=tk.FLAT,
+            borderwidth=0,
+            exportselection=False,
+        )
+        self.ws_file_list.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+        self.ws_file_list.bind("<Double-Button-1>", lambda _e: self._attach_ws_selected())
+        ws_btns = ttk.Frame(self.side_tab_files)
+        ws_btns.pack(fill=tk.X)
+        ttk.Button(ws_btns, text="+ Attach", command=self._attach_ws_selected).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(ws_btns, text="Refresh", command=self._refresh_ws_files_async).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Button(ws_btns, text="Open Folder", command=self._open_workspace_folder).pack(side=tk.LEFT, padx=(4, 0))
+
+        # Side Tab 3: Activity Feed
+        self.side_tab_activity = ttk.Frame(self.side_nb, padding=6)
+        self.side_nb.add(self.side_tab_activity, text="Activity")
+        act_bar = ttk.Frame(self.side_tab_activity)
+        act_bar.pack(fill=tk.X, pady=(0, 4))
+        ttk.Label(act_bar, text="Tool calls & results", foreground="#8b949e").pack(side=tk.LEFT)
+        ttk.Button(act_bar, text="Clear", command=self._clear_activity).pack(side=tk.RIGHT)
+        self.act_log = scrolledtext.ScrolledText(
+            self.side_tab_activity,
+            wrap=tk.WORD,
+            bg="#090c10",
+            fg="#c9d1d9",
+            font=("Consolas", 9),
+            padx=8,
+            pady=6,
+            relief=tk.FLAT,
+            borderwidth=0,
+            state=tk.DISABLED,
+        )
+        self.act_log.pack(fill=tk.BOTH, expand=True)
+        self.act_log.tag_configure("time", foreground="#6e7681")
+        self.act_log.tag_configure("tool", foreground="#79c0ff", font=("Consolas", 9, "bold"))
+        self.act_log.tag_configure("ok", foreground="#7ee787")
+        self.act_log.tag_configure("err", foreground="#ff7b72")
+
+        self._side_tab_map = {
+            "terminal": self.side_tab_terminal,
+            "files": self.side_tab_files,
+            "activity": self.side_tab_activity,
+        }
+        initial_tab = self._side_tab_map.get(self.config.ui_side_tab, self.side_tab_terminal)
+        self.side_nb.select(initial_tab)
+        self.side_nb.bind("<<NotebookTabChanged>>", self._on_side_tab_changed)
+
+        if self._side_visible:
+            self.chat_paned.add(self.side_panel, weight=2)
 
         self.activity_var = tk.StringVar(value="Idle")
         ttk.Label(
@@ -910,8 +1008,66 @@ class LocalCodeGUI:
             on_token_cb=lambda tok: self.ui_queue.put(("chat_token", tok)),
             on_reasoning_cb=lambda rtok: self.ui_queue.put(("chat_think", rtok)),
             on_tool_cb=lambda name, args: self.ui_queue.put(("chat_tool", (name, args))),
+            on_tool_result_cb=lambda name, args, res: self.ui_queue.put(("chat_tool_result", (name, args, res))),
             on_status_cb=lambda st: self.ui_queue.put(("chat_status", st)),
+            on_terminal_cb=lambda evt, payload: self.ui_queue.put(("term_event", (evt, payload))),
         )
+
+    def _toggle_side_panel(self) -> None:
+        self._side_visible = not self._side_visible
+        if self._side_visible:
+            self.chat_paned.add(self.side_panel, weight=2)
+            self.toggle_panel_btn.configure(text="Hide Panel")
+        else:
+            try:
+                self.chat_paned.forget(self.side_panel)
+            except tk.TclError:
+                pass
+            self.toggle_panel_btn.configure(text="Show Panel")
+        self.config.ui_side_visible = self._side_visible
+        self.config.save_global()
+
+    def _show_side_tab(self, tab_name: str) -> None:
+        if not self._side_visible:
+            self._toggle_side_panel()
+        widget = self._side_tab_map.get(tab_name)
+        if widget is not None:
+            self.side_nb.select(widget)
+
+    def _toggle_auto_open_term(self) -> None:
+        self.config.ui_auto_open_terminal = self.auto_open_term_var.get()
+        self.config.save_global()
+
+    def _on_side_tab_changed(self, _evt: Any) -> None:
+        selected = self.side_nb.select()
+        for name, widget in self._side_tab_map.items():
+            if str(widget) == str(selected):
+                if self.config.ui_side_tab != name:
+                    self.config.ui_side_tab = name
+                    self.config.save_global()
+                break
+
+    def _append_term(self, text: str, tag: str = "out") -> None:
+        self.term_log.configure(state=tk.NORMAL)
+        self.term_log.insert(tk.END, text, tag)
+        self.term_log.see(tk.END)
+        self.term_log.configure(state=tk.DISABLED)
+
+    def _clear_terminal(self) -> None:
+        self.term_log.configure(state=tk.NORMAL)
+        self.term_log.delete("1.0", tk.END)
+        self.term_log.configure(state=tk.DISABLED)
+
+    def _append_activity(self, text: str, tag: str = "ok") -> None:
+        self.act_log.configure(state=tk.NORMAL)
+        self.act_log.insert(tk.END, text, tag)
+        self.act_log.see(tk.END)
+        self.act_log.configure(state=tk.DISABLED)
+
+    def _clear_activity(self) -> None:
+        self.act_log.configure(state=tk.NORMAL)
+        self.act_log.delete("1.0", tk.END)
+        self.act_log.configure(state=tk.DISABLED)
 
     def _gui_confirm(self, title: str, preview: str) -> bool:
         ev = threading.Event()
@@ -1408,8 +1564,6 @@ class LocalCodeGUI:
                         self._append_chat("localcode> ", "assistant")
                     self._append_chat(payload, "assistant")
                 elif kind == "chat_tool":
-                    import json
-
                     name, args = payload
                     if self._think_started:
                         self._append_chat("\n", "think")
@@ -1418,6 +1572,38 @@ class LocalCodeGUI:
                         self._append_chat("\n", "assistant")
                         self._stream_started = False
                     self._append_chat(f"  -> tool: {name}({json.dumps(args)[:240]})\n", "sys")
+                    ts = time.strftime("%H:%M:%S")
+                    self._append_activity(f"[{ts}] ", "time")
+                    self._append_activity(f"{name}", "tool")
+                    self._append_activity(f" {json.dumps(args)[:180]}\n", "ok")
+                elif kind == "chat_tool_result":
+                    name, _args, res = payload
+                    first_line = (res or "").splitlines()[0][:160] if res else "(empty)"
+                    is_err = first_line.startswith("Error") or "cancelled" in first_line.lower() or "timed out" in first_line.lower()
+                    self._append_activity(f"    -> {first_line}\n", "err" if is_err else "ok")
+                elif kind == "term_event":
+                    evt, data = payload
+                    if evt == "start":
+                        if self.config.ui_auto_open_terminal:
+                            self._show_side_tab("terminal")
+                        ts = time.strftime("%H:%M:%S")
+                        self._append_term(f"\n[{ts}] {data.get('cwd', '')}\n$ {data.get('cmd', '')}\n", "cmd")
+                    elif evt == "out":
+                        self._append_term(data.get("text", ""), "out")
+                    elif evt == "err":
+                        self._append_term(data.get("text", ""), "err")
+                    elif evt == "end":
+                        st = data.get("status", "done")
+                        secs = data.get("seconds", 0.0)
+                        code = data.get("code")
+                        if st == "done" and code == 0:
+                            self._append_term(f"[exit 0 in {secs:.1f}s]\n", "ok")
+                        elif st == "cancelled":
+                            self._append_term(f"[cancelled after {secs:.1f}s]\n", "warn")
+                        elif st == "timeout":
+                            self._append_term(f"[timed out after {secs:.1f}s]\n", "err")
+                        else:
+                            self._append_term(f"[exit {code} in {secs:.1f}s]\n", "err")
                 elif kind == "confirm_action":
                     title, preview, result, ev = payload
                     self._activity_text = f"Waiting for approval: {title}"

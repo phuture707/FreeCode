@@ -191,12 +191,14 @@ class ToolExecutor:
         memory: PersistentMemory,
         confirm_fn: Callable[[str, str], bool] | None = None,
         cancel_event: threading.Event | None = None,
+        terminal_cb: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.workspace = workspace.resolve()
         self.config = config
         self.memory = memory
         self.confirm_fn = confirm_fn
         self.cancel_event = cancel_event
+        self.terminal_cb = terminal_cb
 
     def resolve_path(self, raw_path: str) -> Path:
         p = Path(raw_path).expanduser()
@@ -365,6 +367,31 @@ class ToolExecutor:
                         return "\n".join(results) + "\n... (stopped at 100 matches)"
         return "\n".join(results) if results else f"No matches for '{pattern}'."
 
+    def _kill_tree(self, proc: subprocess.Popen) -> None:
+        """Kill a process and all of its children (e.g. powershell -> cargo -> rustc)."""
+        try:
+            import psutil
+
+            parent = psutil.Process(proc.pid)
+            for child in parent.children(recursive=True):
+                try:
+                    child.kill()
+                except psutil.Error:
+                    pass
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+    def _emit_term(self, event: str, payload: dict[str, Any]) -> None:
+        if self.terminal_cb is not None:
+            try:
+                self.terminal_cb(event, payload)
+            except Exception:
+                pass
+
     def _tool_run_command(self, args: dict[str, Any]) -> str:
         cmd = args["command"]
         cwd = self.resolve_path(args.get("cwd") or ".")
@@ -378,37 +405,76 @@ class ToolExecutor:
             shell_cmd = ["bash", "-lc", cmd]
 
         creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        started = time.time()
+        self._emit_term("start", {"cmd": cmd, "cwd": str(cwd), "timeout": timeout})
         proc = subprocess.Popen(
             shell_cmd,
             cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
+            bufsize=1,
             creationflags=creationflags,
         )
-        deadline = time.time() + timeout
+
+        out_lines: list[str] = []
+        err_lines: list[str] = []
+
+        def pump(stream: Any, sink: list[str], kind: str) -> None:
+            # Always drain both pipes while the process runs; otherwise a command with
+            # more than ~64 KB of output blocks on write and never finishes.
+            try:
+                for line in iter(stream.readline, ""):
+                    sink.append(line)
+                    self._emit_term(kind, {"text": line})
+            except (ValueError, OSError):
+                pass
+
+        readers = [
+            threading.Thread(target=pump, args=(proc.stdout, out_lines, "out"), daemon=True),
+            threading.Thread(target=pump, args=(proc.stderr, err_lines, "err"), daemon=True),
+        ]
+        for t in readers:
+            t.start()
+
+        status = "done"
+        deadline = started + timeout
         while proc.poll() is None:
             if self.cancel_event is not None and self.cancel_event.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                return "Command cancelled by user."
+                self._kill_tree(proc)
+                status = "cancelled"
+                break
             if time.time() >= deadline:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=2)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                raise subprocess.TimeoutExpired(shell_cmd, timeout)
-            time.sleep(0.15)
-        out_raw, err_raw = proc.communicate()
-        out = (out_raw or "").strip()
-        err = (err_raw or "").strip()
-        parts = [f"Exit code: {proc.returncode}"]
+                self._kill_tree(proc)
+                status = "timeout"
+                break
+            time.sleep(0.1)
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            self._kill_tree(proc)
+        for t in readers:
+            t.join(timeout=2)
+
+        elapsed = time.time() - started
+        code = proc.returncode
+        self._emit_term("end", {"code": code, "seconds": elapsed, "status": status})
+
+        out = "".join(out_lines).strip()
+        err = "".join(err_lines).strip()
+        if status == "cancelled":
+            head = "Command cancelled by user."
+        elif status == "timeout":
+            head = (
+                f"Command timed out after {timeout}s and was killed (partial output below). "
+                "Retry with a larger `timeout` (max 600) or run it in smaller steps."
+            )
+        else:
+            head = f"Exit code: {code}"
+        parts = [head]
         if out:
             parts.append(f"STDOUT:\n{out}")
         if err:

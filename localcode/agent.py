@@ -49,7 +49,9 @@ class LocalAgent:
         on_token_cb: Callable[[str], None] | None = None,
         on_reasoning_cb: Callable[[str], None] | None = None,
         on_tool_cb: Callable[[str, dict[str, Any]], None] | None = None,
+        on_tool_result_cb: Callable[[str, dict[str, Any], str], None] | None = None,
         on_status_cb: Callable[[str], None] | None = None,
+        on_terminal_cb: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.workspace = workspace.resolve()
         self.config = config
@@ -58,6 +60,7 @@ class LocalAgent:
         self.on_token_cb = on_token_cb
         self.on_reasoning_cb = on_reasoning_cb
         self.on_tool_cb = on_tool_cb
+        self.on_tool_result_cb = on_tool_result_cb
         self.on_status_cb = on_status_cb
         self.cancel_event = threading.Event()
         self._steer_lock = threading.Lock()
@@ -70,6 +73,7 @@ class LocalAgent:
             memory=self.memory,
             confirm_fn=confirm_fn or self._confirm_action,
             cancel_event=self.cancel_event,
+            terminal_cb=on_terminal_cb,
         )
         self.messages: list[dict[str, Any]] = []
         self.reset_conversation()
@@ -262,6 +266,8 @@ class LocalAgent:
                     )
                 else:
                     result = self.tools.execute(name, args)
+                if self.on_tool_result_cb:
+                    self.on_tool_result_cb(name, args, result)
                 self.messages.append(
                     {
                         "role": "tool",

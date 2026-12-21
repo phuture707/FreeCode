@@ -94,6 +94,11 @@ class Config:
     model_configs: dict[str, dict[str, Any]] = field(default_factory=dict)
     recent_workspaces: list[str] = field(default_factory=list)
 
+    # GUI layout preferences
+    ui_side_visible: bool = True        # show the right-hand side panel (Files / Terminal / Activity)
+    ui_side_tab: str = "terminal"       # which tab is active: "files" | "terminal" | "activity"
+    ui_auto_open_terminal: bool = False  # pop the panel open when the model runs a command
+
     def __post_init__(self) -> None:
         self._base_defaults: dict[str, Any] = {
             k: getattr(self, k) for k in MODEL_OVERRIDABLE_FIELDS
