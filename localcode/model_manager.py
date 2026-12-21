@@ -359,12 +359,21 @@ class ModelManager:
         if os.name == "nt":
             creationflags = subprocess.CREATE_NO_WINDOW
 
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            creationflags=creationflags,
-        )
+        # Send server logs to a file. A PIPE that nobody drains fills up (~64 KB) and
+        # silently freezes llama-server after a request or two.
+        GLOBAL_DIR.mkdir(parents=True, exist_ok=True)
+        log_path = GLOBAL_DIR / "llama_server.log"
+        log_fh = open(log_path, "wb")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+        finally:
+            log_fh.close()
         self._llama_proc = proc
         self._write_pidfile(proc.pid)
         self._register_cleanup()
@@ -376,11 +385,13 @@ class ModelManager:
                 return False, "Model load cancelled (superseded by another load or unload)."
             if proc.poll() is not None:
                 err = ""
-                if proc.stderr:
-                    err = proc.stderr.read().decode("utf-8", errors="replace")[-1500:]
+                try:
+                    err = log_path.read_text(encoding="utf-8", errors="replace")[-1500:]
+                except OSError:
+                    pass
                 if self._llama_proc is proc:
                     self._llama_proc = None
-                return False, f"llama-server exited unexpectedly:\n{err}"
+                return False, f"llama-server exited unexpectedly (full log: {log_path}):\n{err}"
             try:
                 r = httpx.get(health_url, timeout=1.5)
                 if r.status_code == 200:
