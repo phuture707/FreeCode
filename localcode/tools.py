@@ -367,7 +367,7 @@ class ToolExecutor:
     def _tool_run_command(self, args: dict[str, Any]) -> str:
         cmd = args["command"]
         cwd = self.resolve_path(args.get("cwd") or ".")
-        timeout = max(1, min(600, int(args.get("timeout") or 120)))
+        timeout = max(5, min(600, int(args.get("timeout") or 120)))
         if not self._confirm(f"Run command in {cwd}", cmd):
             return "Cancelled by user."
 

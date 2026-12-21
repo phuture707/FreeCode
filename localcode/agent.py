@@ -124,6 +124,7 @@ class LocalAgent:
 
         final_text = ""
         tool_parse_retries = 0
+        seen_tool_calls: dict[str, int] = {}
         for step in range(self.config.max_agent_steps):
             if self.cancel_event.is_set():
                 return final_text or "Stopped by user."
@@ -249,7 +250,18 @@ class LocalAgent:
                     self.on_status_cb(f"Running {name}{detail_str}...")
                 if self.on_tool_cb:
                     self.on_tool_cb(name, args)
-                result = self.tools.execute(name, args)
+
+                sig = f"{name}:{json.dumps(args, sort_keys=True)}"
+                seen_tool_calls[sig] = seen_tool_calls.get(sig, 0) + 1
+                if seen_tool_calls[sig] >= 4:
+                    return final_text or "Stopped: model repeated the same failing tool call."
+                if seen_tool_calls[sig] >= 2:
+                    result = (
+                        f"Loop guard: you already ran `{name}` with these exact arguments and it did not solve the issue. "
+                        "Do NOT repeat the exact same call — try a different command, path, or timeout."
+                    )
+                else:
+                    result = self.tools.execute(name, args)
                 self.messages.append(
                     {
                         "role": "tool",
