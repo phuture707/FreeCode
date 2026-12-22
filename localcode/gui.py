@@ -593,6 +593,7 @@ class LocalCodeGUI:
             "  lower (8192 or 12288) if generation crawls because VRAM spilled into system RAM.\n"
             "• max_tokens: Max tokens per reply/tool call (default 8192). Raise (12288–16384) if big file writes get cut off.\n"
             "• max_tool_output_chars: Max chars kept per read_file/command (default 24000). Raise if file reads/logs truncate.\n"
+            "• max_agent_steps: Max tool steps per turn before stopping (default 25). Raise (e.g. 50–80) for big multi-file tasks.\n"
             "• compact_threshold: When history compacts (default 0.82 = 82%). Raise (0.85–0.90) if earlier reads trim too soon;\n"
             "  lower (0.65–0.75) if you hit context-overflow errors.\n"
             "• gpu_layers: -1 puts all layers on GPU; set lower (e.g. 25) to split across GPU + RAM if a model won't fit.\n"

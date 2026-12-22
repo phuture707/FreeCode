@@ -28,6 +28,7 @@ MODEL_OVERRIDABLE_FIELDS: dict[str, type] = {
     "compact_threshold": float,
     "keep_recent_turns": int,
     "max_tool_output_chars": int,
+    "max_agent_steps": int,
     "llama_server_port": int,
     "backend": str,
     "base_url": str,
