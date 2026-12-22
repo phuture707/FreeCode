@@ -13,6 +13,7 @@ from localcode.config import Config, canonical_model_key
 from localcode.memory import ContextManager, PersistentMemory, truncate_tool_output
 from localcode.model_manager import ChatResponse, parse_fallback_tool_calls
 from localcode.tools import ToolExecutor
+from localcode.updater import apply_update, get_app_repo_dir
 
 
 class TestLocalCode(unittest.TestCase):
@@ -181,6 +182,12 @@ class TestLocalCode(unittest.TestCase):
         out = agent.run_turn("read missing.txt")
         self.assertEqual(out, "Checked the workspace and summarized what is actually here.")
         self.assertEqual(mm.chat_completion.call_count, 4)
+
+    def test_updater_helpers(self) -> None:
+        self.assertTrue((get_app_repo_dir() / "localcode" / "updater.py").exists())
+        ok, msg = apply_update(self.ws)
+        self.assertFalse(ok)
+        self.assertIn("not a git repo", msg)
 
 
 if __name__ == "__main__":

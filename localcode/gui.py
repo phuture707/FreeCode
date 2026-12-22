@@ -28,6 +28,7 @@ from .agent import LocalAgent
 from .config import GLOBAL_DIR, MODEL_OVERRIDABLE_FIELDS, Config, canonical_model_key, get_central_models_dir
 from .model_manager import ModelManager, find_gguf_files, list_ollama_models
 from .tools import IGNORE_DIRS, TOOL_SCHEMAS
+from .updater import UpdateInfo, apply_update, check_for_updates, spawn_restart
 
 RECOMMENDED_MODELS = [
     (
@@ -293,6 +294,8 @@ class LocalCodeGUI:
         self.status_var = tk.StringVar(value="Model: not loaded")
         ttk.Label(top, textvariable=self.status_var, font=("Segoe UI", 10, "bold")).pack(side=tk.LEFT)
 
+        self.update_btn = ttk.Button(top, text="Check for Updates", command=self._check_updates_async)
+        self.update_btn.pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(top, text="Unload / Free VRAM", command=self._unload_model).pack(side=tk.RIGHT, padx=(6, 0))
         ttk.Button(top, text="Load Active Model", style="Accent.TButton", command=self._load_active_model).pack(
             side=tk.RIGHT, padx=(6, 0)
@@ -634,9 +637,15 @@ class LocalCodeGUI:
             width=64,
         )
         cb.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
-        ttk.Button(dl_box, text="Download & Set Default", style="Accent.TButton", command=self._download_selected).pack(
-            side=tk.LEFT
+        ttk.Button(dl_box, text="Download", command=lambda: self._download_selected(set_default=False)).pack(
+            side=tk.LEFT, padx=(0, 6)
         )
+        ttk.Button(
+            dl_box,
+            text="Download & Set Default",
+            style="Accent.TButton",
+            command=lambda: self._download_selected(set_default=True),
+        ).pack(side=tk.LEFT)
 
         self.setup_log = scrolledtext.ScrolledText(
             self.tab_setup,
@@ -703,7 +712,13 @@ class LocalCodeGUI:
         dl_row = ttk.Frame(right)
         dl_row.pack(fill=tk.X)
         ttk.Button(
-            dl_row, text="Download & Set as Default", style="Accent.TButton", command=self._download_hf_selected
+            dl_row, text="Download", command=lambda: self._download_hf_selected(set_default=False)
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            dl_row,
+            text="Download & Set as Default",
+            style="Accent.TButton",
+            command=lambda: self._download_hf_selected(set_default=True),
         ).pack(side=tk.LEFT)
         self.hf_status_var = tk.StringVar(value="Click Search or Coding Picks to browse free GGUF models.")
         ttk.Label(dl_row, textvariable=self.hf_status_var, foreground="#8b949e").pack(side=tk.LEFT, padx=10)
@@ -737,7 +752,7 @@ class LocalCodeGUI:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _download_hf_selected(self) -> None:
+    def _download_hf_selected(self, set_default: bool = True) -> None:
         sel = self.hf_file_list.curselection()
         if not sel:
             messagebox.showwarning("Select File", "Select a GGUF file on the right first.")
@@ -782,10 +797,13 @@ class LocalCodeGUI:
                                             f"Part {idx}/{len(parts)} ({out_path.name}): {pct}% ({done // (1024*1024)} MB)",
                                         )
                                     )
-                self.config.gguf_path = str(first_path)
-                self.config.backend = "llama_server"
-                self.config.save_global()
-                self.ui_queue.put(("hf_status", f"Ready! Saved default: {first_path.name}"))
+                if set_default:
+                    self.config.gguf_path = str(first_path)
+                    self.config.backend = "llama_server"
+                    self.config.save_global()
+                    self.ui_queue.put(("hf_status", f"Ready! Saved default: {first_path.name}"))
+                else:
+                    self.ui_queue.put(("hf_status", f"Downloaded: {first_path.name} (default unchanged)"))
                 self.ui_queue.put(("refresh_env", None))
             except Exception as e:
                 self.ui_queue.put(("hf_status", f"Download failed: {e}"))
@@ -1252,7 +1270,28 @@ class LocalCodeGUI:
         self.chat_log.delete("1.0", tk.END)
         self.chat_log.configure(state=tk.DISABLED)
 
+    def _check_updates_async(self) -> None:
+        self.update_btn.configure(state=tk.DISABLED, text="Checking...")
+
+        def worker() -> None:
+            info = check_for_updates()
+            self.ui_queue.put(("update_checked", info))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_update_async(self) -> None:
+        self.update_btn.configure(state=tk.DISABLED, text="Updating...")
+        self._append_chat("Downloading update from GitHub...\n", "sys")
+        self.nb.select(self.tab_chat)
+
+        def worker() -> None:
+            ok, msg = apply_update()
+            self.ui_queue.put(("update_applied", (ok, msg)))
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def _load_active_model(self) -> None:
+        self.nb.select(self.tab_chat)
         if self.config.gguf_path:
             self._load_gguf_async(Path(self.config.gguf_path))
         else:
@@ -1264,6 +1303,7 @@ class LocalCodeGUI:
             threading.Thread(target=worker, daemon=True).start()
 
     def _load_gguf_async(self, path: Path) -> None:
+        self.nb.select(self.tab_chat)
         if self._loading_model:
             self._append_chat("A model load is already in progress...\n", "sys")
             return
@@ -1277,6 +1317,8 @@ class LocalCodeGUI:
         threading.Thread(target=worker, daemon=True).start()
 
     def _connect_ollama_async(self, model_name: str) -> None:
+        self.nb.select(self.tab_chat)
+
         def worker() -> None:
             ok, msg = self.model_manager.connect_ollama(model_name)
             self.ui_queue.put(("model_loaded", (ok, msg)))
@@ -1542,7 +1584,7 @@ class LocalCodeGUI:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _download_selected(self) -> None:
+    def _download_selected(self, set_default: bool = True) -> None:
         label = self.dl_choice_var.get()
         match = next((m for m in RECOMMENDED_MODELS if m[0] == label), None)
         if not match:
@@ -1571,10 +1613,13 @@ class LocalCodeGUI:
                             if pct >= last_pct + 10:
                                 last_pct = pct
                                 self.ui_queue.put(("setup_log", f"  {filename}: {pct}% ({done // (1024*1024)} MB)"))
-                self.config.gguf_path = str(out_path)
-                self.config.backend = "llama_server"
-                self.config.save_global()
-                self.ui_queue.put(("setup_log", f"Downloaded & set as default: {out_path}"))
+                if set_default:
+                    self.config.gguf_path = str(out_path)
+                    self.config.backend = "llama_server"
+                    self.config.save_global()
+                    self.ui_queue.put(("setup_log", f"Downloaded & set as default: {out_path}"))
+                else:
+                    self.ui_queue.put(("setup_log", f"Downloaded (default unchanged): {out_path}"))
                 self.ui_queue.put(("refresh_env", None))
             except Exception as e:
                 self.ui_queue.put(("setup_log", f"Download error: {e}"))
@@ -1762,6 +1807,52 @@ class LocalCodeGUI:
                             else:
                                 self.vram_var.set(f"VRAM: {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%) | GPU: {util}%")
                                 self.vram_label.configure(fg="#7ee787")
+                    elif kind == "update_checked":
+                        info: UpdateInfo = payload
+                        self.update_btn.configure(state=tk.NORMAL, text="Check for Updates")
+                        if info.error:
+                            messagebox.showerror("Update Check Failed", info.error, parent=self.root)
+                        elif not info.available:
+                            sha_note = f" ({info.local_sha})" if info.local_sha else ""
+                            messagebox.showinfo(
+                                "Up to Date",
+                                f"FreeCode v{__version__}{sha_note} is up to date.",
+                                parent=self.root,
+                            )
+                        else:
+                            details = info.summary or f"{info.local_sha} -> {info.remote_sha}"
+                            if info.is_git_repo:
+                                if messagebox.askyesno(
+                                    "Update Available",
+                                    f"{info.behind_count} new update(s) available:\n\n{details}\n\n"
+                                    "Download update and restart FreeCode now?",
+                                    parent=self.root,
+                                ):
+                                    self._apply_update_async()
+                            else:
+                                messagebox.showinfo(
+                                    "Update Available",
+                                    f"New update available:\n\n{details}\n\n"
+                                    "Download the latest version from GitHub (non-git install).",
+                                    parent=self.root,
+                                )
+                    elif kind == "update_applied":
+                        ok, msg = payload
+                        self.update_btn.configure(state=tk.NORMAL, text="Check for Updates")
+                        if ok:
+                            self._append_chat(f"Update complete:\n{msg}\nRestarting FreeCode...\n", "sys")
+                            try:
+                                spawn_restart(self.workspace)
+                                self._on_close()
+                            except Exception as exc:
+                                messagebox.showinfo(
+                                    "Update Complete",
+                                    f"Update installed:\n{msg}\n\nPlease restart FreeCode manually ({exc}).",
+                                    parent=self.root,
+                                )
+                        else:
+                            self._append_chat(f"\n{msg}\n", "err")
+                            messagebox.showerror("Update Failed", msg, parent=self.root)
                     elif kind == "refresh_env":
                         self._refresh_env_and_models_async()
                 except Exception as exc:
@@ -1789,8 +1880,15 @@ class LocalCodeGUI:
 
 
 def main(workspace: Path | None = None) -> int:
+    import sys as _sys
+
+    ws = workspace
+    if ws is None and len(_sys.argv) > 1:
+        cand = Path(_sys.argv[1])
+        if cand.exists():
+            ws = cand
     root = tk.Tk()
-    LocalCodeGUI(root, workspace or Path.cwd())
+    LocalCodeGUI(root, ws or Path.cwd())
     root.mainloop()
     return 0
 
