@@ -794,9 +794,38 @@ class LocalCodeGUI:
 
     # ---------------- Helpers ----------------
 
+    @staticmethod
+    def _merge_text_chunks(chunks: list[tuple[str, str]]) -> list[tuple[str, str]]:
+        merged: list[tuple[str, str]] = []
+        for text, tag in chunks:
+            if not text:
+                continue
+            if merged and merged[-1][1] == tag:
+                merged[-1] = (merged[-1][0] + text, tag)
+            else:
+                merged.append((text, tag))
+        return merged
+
+    @staticmethod
+    def _trim_text_lines(widget: tk.Text, max_lines: int) -> None:
+        try:
+            line_count = int(widget.index("end-1c").split(".")[0])
+            if line_count > max_lines:
+                drop_to = line_count - max_lines + 1
+                widget.delete("1.0", f"{drop_to}.0")
+        except Exception:
+            pass
+
     def _append_chat(self, text: str, tag: str = "assistant") -> None:
+        self._append_chat_batch([(text, tag)])
+
+    def _append_chat_batch(self, chunks: list[tuple[str, str]]) -> None:
+        merged = self._merge_text_chunks(chunks)
+        if not merged:
+            return
         self.chat_log.configure(state=tk.NORMAL)
-        self.chat_log.insert(tk.END, text, tag)
+        for text, tag in merged:
+            self.chat_log.insert(tk.END, text, tag)
         self.chat_log.see(tk.END)
         self.chat_log.configure(state=tk.DISABLED)
 
@@ -1048,8 +1077,16 @@ class LocalCodeGUI:
                 break
 
     def _append_term(self, text: str, tag: str = "out") -> None:
+        self._append_term_batch([(text, tag)])
+
+    def _append_term_batch(self, chunks: list[tuple[str, str]]) -> None:
+        merged = self._merge_text_chunks(chunks)
+        if not merged:
+            return
         self.term_log.configure(state=tk.NORMAL)
-        self.term_log.insert(tk.END, text, tag)
+        for text, tag in merged:
+            self.term_log.insert(tk.END, text, tag)
+        self._trim_text_lines(self.term_log, 5000)
         self.term_log.see(tk.END)
         self.term_log.configure(state=tk.DISABLED)
 
@@ -1059,8 +1096,16 @@ class LocalCodeGUI:
         self.term_log.configure(state=tk.DISABLED)
 
     def _append_activity(self, text: str, tag: str = "ok") -> None:
+        self._append_activity_batch([(text, tag)])
+
+    def _append_activity_batch(self, chunks: list[tuple[str, str]]) -> None:
+        merged = self._merge_text_chunks(chunks)
+        if not merged:
+            return
         self.act_log.configure(state=tk.NORMAL)
-        self.act_log.insert(tk.END, text, tag)
+        for text, tag in merged:
+            self.act_log.insert(tk.END, text, tag)
+        self._trim_text_lines(self.act_log, 2000)
         self.act_log.see(tk.END)
         self.act_log.configure(state=tk.DISABLED)
 
@@ -1537,163 +1582,205 @@ class LocalCodeGUI:
         threading.Thread(target=worker, daemon=True).start()
 
     def _poll_queue(self) -> None:
+        chat_batch: list[tuple[str, str]] = []
+        term_batch: list[tuple[str, str]] = []
+        act_batch: list[tuple[str, str]] = []
+
+        def flush_batches() -> None:
+            if chat_batch:
+                self._append_chat_batch(chat_batch)
+                chat_batch.clear()
+            if term_batch:
+                self._append_term_batch(term_batch)
+                term_batch.clear()
+            if act_batch:
+                self._append_activity_batch(act_batch)
+                act_batch.clear()
+
+        deadline = time.monotonic() + 0.025
+        processed = 0
+        hit_limit = False
         try:
-            while True:
-                kind, payload = self.ui_queue.get_nowait()
-                if kind == "model_loaded":
-                    ok, msg = payload
-                    self._loading_model = False
-                    self._update_status_bar()
-                    self._load_config_form(self.config.active_model_key())
-                    self._append_chat(msg + "\n", "sys" if ok else "err")
-                    if not ok:
-                        messagebox.showerror("Model Load Failed", msg, parent=self.root)
-                elif kind == "chat_status":
-                    self._activity_text = payload
-                elif kind == "chat_think":
-                    if not self._think_started:
-                        self._think_started = True
-                        self._append_chat("thinking: ", "think")
-                    self._append_chat(payload, "think")
-                elif kind == "chat_token":
-                    if self._think_started:
-                        self._append_chat("\n", "think")
-                        self._think_started = False
-                    if not self._stream_started:
-                        self._stream_started = True
-                        self._append_chat("localcode> ", "assistant")
-                    self._append_chat(payload, "assistant")
-                elif kind == "chat_tool":
-                    name, args = payload
-                    if self._think_started:
-                        self._append_chat("\n", "think")
-                        self._think_started = False
-                    if self._stream_started:
-                        self._append_chat("\n", "assistant")
-                        self._stream_started = False
-                    self._append_chat(f"  -> tool: {name}({json.dumps(args)[:240]})\n", "sys")
-                    ts = time.strftime("%H:%M:%S")
-                    self._append_activity(f"[{ts}] ", "time")
-                    self._append_activity(f"{name}", "tool")
-                    self._append_activity(f" {json.dumps(args)[:180]}\n", "ok")
-                elif kind == "chat_tool_result":
-                    name, _args, res = payload
-                    first_line = (res or "").splitlines()[0][:160] if res else "(empty)"
-                    is_err = first_line.startswith("Error") or "cancelled" in first_line.lower() or "timed out" in first_line.lower()
-                    self._append_activity(f"    -> {first_line}\n", "err" if is_err else "ok")
-                elif kind == "term_event":
-                    evt, data = payload
-                    if evt == "start":
-                        if self.config.ui_auto_open_terminal:
-                            self._show_side_tab("terminal")
-                        ts = time.strftime("%H:%M:%S")
-                        self._append_term(f"\n[{ts}] {data.get('cwd', '')}\n$ {data.get('cmd', '')}\n", "cmd")
-                    elif evt == "out":
-                        self._append_term(data.get("text", ""), "out")
-                    elif evt == "err":
-                        self._append_term(data.get("text", ""), "err")
-                    elif evt == "end":
-                        st = data.get("status", "done")
-                        secs = data.get("seconds", 0.0)
-                        code = data.get("code")
-                        if st == "done" and code == 0:
-                            self._append_term(f"[exit 0 in {secs:.1f}s]\n", "ok")
-                        elif st == "cancelled":
-                            self._append_term(f"[cancelled after {secs:.1f}s]\n", "warn")
-                        elif st == "timeout":
-                            self._append_term(f"[timed out after {secs:.1f}s]\n", "err")
-                        else:
-                            self._append_term(f"[exit {code} in {secs:.1f}s]\n", "err")
-                elif kind == "confirm_action":
-                    title, preview, result, ev = payload
-                    self._activity_text = f"Waiting for approval: {title}"
-                    snippet = preview if len(preview) <= 800 else preview[:800] + "\n..."
-                    result["ok"] = messagebox.askyesno(
-                        title,
-                        f"{snippet}\n\nAllow this action?",
-                        parent=self.root,
-                    )
-                    ev.set()
-                elif kind == "ws_files_ready":
-                    self._ws_all_files = payload
-                    self._filter_ws_files()
-                elif kind == "chat_done":
-                    ok, body = payload
-                    self._busy = False
-                    self._activity_text = "Idle"
-                    self.activity_var.set("Idle")
-                    self.send_btn.configure(text="Send", state=tk.NORMAL)
-                    self.stop_btn.configure(state=tk.DISABLED)
-                    self._update_status_bar()
-                    if self._think_started:
-                        self._append_chat("\n", "think")
-                        self._think_started = False
-                    if ok:
-                        self._last_reply = body or ""
+            while processed < 400 and time.monotonic() < deadline:
+                try:
+                    kind, payload = self.ui_queue.get_nowait()
+                except queue.Empty:
+                    break
+                processed += 1
+                try:
+                    if kind == "model_loaded":
+                        flush_batches()
+                        ok, msg = payload
+                        self._loading_model = False
+                        self._update_status_bar()
+                        self._load_config_form(self.config.active_model_key())
+                        self._append_chat(msg + "\n", "sys" if ok else "err")
+                        if not ok:
+                            messagebox.showerror("Model Load Failed", msg, parent=self.root)
+                    elif kind == "chat_status":
+                        self._activity_text = payload
+                    elif kind == "chat_think":
+                        if not self._think_started:
+                            self._think_started = True
+                            chat_batch.append(("thinking: ", "think"))
+                        chat_batch.append((payload, "think"))
+                    elif kind == "chat_token":
+                        if self._think_started:
+                            chat_batch.append(("\n", "think"))
+                            self._think_started = False
+                        if not self._stream_started:
+                            self._stream_started = True
+                            chat_batch.append(("localcode> ", "assistant"))
+                        chat_batch.append((payload, "assistant"))
+                    elif kind == "chat_tool":
+                        name, args = payload
+                        if self._think_started:
+                            chat_batch.append(("\n", "think"))
+                            self._think_started = False
                         if self._stream_started:
-                            self._append_chat("\n", "assistant")
-                        elif body:
-                            self._append_chat(f"localcode> {body}\n", "assistant")
-                    else:
-                        self._append_chat(f"\nError: {body}\n", "err")
-                    self._stream_started = False
-                elif kind == "setup_log":
-                    self._append_setup_log(payload)
-                elif kind == "hf_status":
-                    self.hf_status_var.set(payload)
-                elif kind == "hf_repos":
-                    ok, data = payload
-                    self.hf_repo_list.delete(0, tk.END)
-                    if ok:
-                        self._hf_repos = data
-                        for r in data:
-                            self.hf_repo_list.insert(tk.END, f"{r['id']}  (↓ {r['downloads']:,})")
-                        self.hf_status_var.set(f"Found {len(data)} GGUF repositories.")
-                    else:
-                        self.hf_status_var.set(f"Search error: {data}")
-                elif kind == "hf_files":
-                    ok, data = payload
-                    self.hf_file_list.delete(0, tk.END)
-                    if ok:
-                        repo_id, files = data
-                        self._hf_files = files
-                        for item in files:
-                            sz_gb = item["size_gb"]
-                            fit = classify_gguf_fit(sz_gb, self._sys_vram_gb, self._sys_ram_gb)
-                            self.hf_file_list.insert(tk.END, f"[{fit}]  {sz_gb:5.2f} GB  {item['label']}")
-                        self.hf_status_var.set(f"{repo_id}: {len(files)} GGUF option(s).")
-                    else:
-                        self.hf_status_var.set(f"Repo error: {data}")
-                elif kind == "env_and_models_ready":
-                    self._apply_env_and_models(*payload)
-                elif kind == "vram_update":
-                    if payload is None:
-                        self.vram_var.set("VRAM: no NVIDIA GPU detected")
-                        self.vram_label.configure(fg="#8b949e")
-                    else:
-                        used_gb, total_gb, util = payload
-                        pct = (used_gb / total_gb * 100.0) if total_gb > 0 else 0.0
-                        spilling = pct >= 92.0 or (self._busy and pct >= 88.0 and util <= 20)
-                        if spilling:
-                            self.vram_var.set(
-                                f"WARNING: VRAM {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%) | GPU {util}% — "
-                                "possible RAM spillover / slowdown! Lower ctx_size or use a smaller quant."
-                            )
-                            self.vram_label.configure(fg="#ff7b72")
-                        elif pct >= 80.0:
-                            self.vram_var.set(f"VRAM: {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%) | GPU: {util}%")
-                            self.vram_label.configure(fg="#d29922")
+                            chat_batch.append(("\n", "assistant"))
+                            self._stream_started = False
+                        chat_batch.append((f"  -> tool: {name}({json.dumps(args)[:240]})\n", "sys"))
+                        ts = time.strftime("%H:%M:%S")
+                        act_batch.append((f"[{ts}] ", "time"))
+                        act_batch.append((f"{name}", "tool"))
+                        act_batch.append((f" {json.dumps(args)[:180]}\n", "ok"))
+                    elif kind == "chat_tool_result":
+                        name, _args, res = payload
+                        first_line = (res or "").splitlines()[0][:160] if res else "(empty)"
+                        is_err = (
+                            first_line.startswith("Error")
+                            or "cancelled" in first_line.lower()
+                            or "timed out" in first_line.lower()
+                        )
+                        act_batch.append((f"    -> {first_line}\n", "err" if is_err else "ok"))
+                    elif kind == "term_event":
+                        evt, data = payload
+                        if evt == "start":
+                            if self.config.ui_auto_open_terminal:
+                                self._show_side_tab("terminal")
+                            ts = time.strftime("%H:%M:%S")
+                            term_batch.append((f"\n[{ts}] {data.get('cwd', '')}\n$ {data.get('cmd', '')}\n", "cmd"))
+                        elif evt == "out":
+                            term_batch.append((data.get("text", ""), "out"))
+                        elif evt == "err":
+                            term_batch.append((data.get("text", ""), "err"))
+                        elif evt == "end":
+                            st = data.get("status", "done")
+                            secs = data.get("seconds", 0.0)
+                            code = data.get("code")
+                            if st == "done" and code == 0:
+                                term_batch.append((f"[exit 0 in {secs:.1f}s]\n", "ok"))
+                            elif st == "cancelled":
+                                term_batch.append((f"[cancelled after {secs:.1f}s]\n", "warn"))
+                            elif st == "timeout":
+                                term_batch.append((f"[timed out after {secs:.1f}s]\n", "err"))
+                            else:
+                                term_batch.append((f"[exit {code} in {secs:.1f}s]\n", "err"))
+                    elif kind == "confirm_action":
+                        flush_batches()
+                        title, preview, result, ev = payload
+                        self._activity_text = f"Waiting for approval: {title}"
+                        snippet = preview if len(preview) <= 800 else preview[:800] + "\n..."
+                        result["ok"] = messagebox.askyesno(
+                            title,
+                            f"{snippet}\n\nAllow this action?",
+                            parent=self.root,
+                        )
+                        ev.set()
+                    elif kind == "ws_files_ready":
+                        self._ws_all_files = payload
+                        self._filter_ws_files()
+                    elif kind == "chat_done":
+                        flush_batches()
+                        ok, body = payload
+                        self._busy = False
+                        self._activity_text = "Idle"
+                        self.activity_var.set("Idle")
+                        self.send_btn.configure(text="Send", state=tk.NORMAL)
+                        self.stop_btn.configure(state=tk.DISABLED)
+                        self._update_status_bar()
+                        if self._think_started:
+                            chat_batch.append(("\n", "think"))
+                            self._think_started = False
+                        if ok:
+                            self._last_reply = body or ""
+                            if self._stream_started:
+                                chat_batch.append(("\n", "assistant"))
+                            elif body:
+                                chat_batch.append((f"localcode> {body}\n", "assistant"))
                         else:
-                            self.vram_var.set(f"VRAM: {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%) | GPU: {util}%")
-                            self.vram_label.configure(fg="#7ee787")
-                elif kind == "refresh_env":
-                    self._refresh_env_and_models_async()
-        except queue.Empty:
-            pass
-        if self._busy:
-            elapsed = int(time.time() - self._busy_started_at)
-            self.activity_var.set(f"Working ({elapsed}s) — {self._activity_text}")
-        self.root.after(100, self._poll_queue)
+                            chat_batch.append((f"\nError: {body}\n", "err"))
+                        self._stream_started = False
+                        flush_batches()
+                    elif kind == "setup_log":
+                        self._append_setup_log(payload)
+                    elif kind == "hf_status":
+                        self.hf_status_var.set(payload)
+                    elif kind == "hf_repos":
+                        ok, data = payload
+                        self.hf_repo_list.delete(0, tk.END)
+                        if ok:
+                            self._hf_repos = data
+                            for r in data:
+                                self.hf_repo_list.insert(tk.END, f"{r['id']}  (↓ {r['downloads']:,})")
+                            self.hf_status_var.set(f"Found {len(data)} GGUF repositories.")
+                        else:
+                            self.hf_status_var.set(f"Search error: {data}")
+                    elif kind == "hf_files":
+                        ok, data = payload
+                        self.hf_file_list.delete(0, tk.END)
+                        if ok:
+                            repo_id, files = data
+                            self._hf_files = files
+                            for item in files:
+                                sz_gb = item["size_gb"]
+                                fit = classify_gguf_fit(sz_gb, self._sys_vram_gb, self._sys_ram_gb)
+                                self.hf_file_list.insert(tk.END, f"[{fit}]  {sz_gb:5.2f} GB  {item['label']}")
+                            self.hf_status_var.set(f"{repo_id}: {len(files)} GGUF option(s).")
+                        else:
+                            self.hf_status_var.set(f"Repo error: {data}")
+                    elif kind == "env_and_models_ready":
+                        self._apply_env_and_models(*payload)
+                    elif kind == "vram_update":
+                        if payload is None:
+                            self.vram_var.set("VRAM: no NVIDIA GPU detected")
+                            self.vram_label.configure(fg="#8b949e")
+                        else:
+                            used_gb, total_gb, util = payload
+                            pct = (used_gb / total_gb * 100.0) if total_gb > 0 else 0.0
+                            spilling = pct >= 92.0 or (self._busy and pct >= 88.0 and util <= 20)
+                            if spilling:
+                                self.vram_var.set(
+                                    f"WARNING: VRAM {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%) | GPU {util}% — "
+                                    "possible RAM spillover / slowdown! Lower ctx_size or use a smaller quant."
+                                )
+                                self.vram_label.configure(fg="#ff7b72")
+                            elif pct >= 80.0:
+                                self.vram_var.set(f"VRAM: {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%) | GPU: {util}%")
+                                self.vram_label.configure(fg="#d29922")
+                            else:
+                                self.vram_var.set(f"VRAM: {used_gb:.1f} / {total_gb:.1f} GB ({pct:.0f}%) | GPU: {util}%")
+                                self.vram_label.configure(fg="#7ee787")
+                    elif kind == "refresh_env":
+                        self._refresh_env_and_models_async()
+                except Exception as exc:
+                    chat_batch.append((f"\n[UI error handling '{kind}': {exc}]\n", "err"))
+            else:
+                hit_limit = not self.ui_queue.empty()
+        finally:
+            try:
+                flush_batches()
+            except Exception:
+                pass
+            if self._busy:
+                elapsed = int(time.time() - self._busy_started_at)
+                self.activity_var.set(f"Working ({elapsed}s) — {self._activity_text}")
+            try:
+                if self.root.winfo_exists():
+                    self.root.after(16 if hit_limit else 50, self._poll_queue)
+            except tk.TclError:
+                pass
 
     def _on_close(self) -> None:
         if self.config.auto_unload_on_exit:
