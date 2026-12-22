@@ -8,9 +8,10 @@ from pathlib import Path
 from unittest import mock
 
 import localcode.config as cfg_mod
+from localcode.agent import LocalAgent, _looks_like_tool_failure
 from localcode.config import Config, canonical_model_key
 from localcode.memory import ContextManager, PersistentMemory, truncate_tool_output
-from localcode.model_manager import parse_fallback_tool_calls
+from localcode.model_manager import ChatResponse, parse_fallback_tool_calls
 from localcode.tools import ToolExecutor
 
 
@@ -137,6 +138,49 @@ class TestLocalCode(unittest.TestCase):
             reloaded.apply_model_settings("ModelA.gguf")
             self.assertEqual(reloaded.ctx_size, 32768)
             self.assertEqual(reloaded.temperature, 0.2)
+
+    def test_looks_like_tool_failure(self) -> None:
+        self.assertTrue(_looks_like_tool_failure("Error reading file: not found"))
+        self.assertTrue(_looks_like_tool_failure("Exit code: 1\nboom"))
+        self.assertTrue(_looks_like_tool_failure("Output (timed out after 120s)"))
+        self.assertFalse(_looks_like_tool_failure("Exit code: 0\nok"))
+        self.assertFalse(_looks_like_tool_failure("Wrote 12 lines to foo.py"))
+
+    def test_agent_invalid_json_args_returns_error_without_executing(self) -> None:
+        mm = mock.MagicMock()
+        mm.chat_completion.side_effect = [
+            ChatResponse(
+                content="",
+                tool_calls=[
+                    {"id": "c1", "function": {"name": "write_file", "arguments": '{"path": "a.py", "content": "x'}}
+                ],
+            ),
+            ChatResponse(content="Fixed and done."),
+            ChatResponse(content="Verified invalid JSON was rejected without executing."),
+        ]
+        agent = LocalAgent(self.ws, Config(auto_approve=True, ctx_size=4096), mm, mock.MagicMock())
+        agent.tools.execute = mock.MagicMock(side_effect=AssertionError("should not execute on invalid JSON"))
+        out = agent.run_turn("write a.py")
+        self.assertEqual(out, "Verified invalid JSON was rejected without executing.")
+        tool_msgs = [m for m in agent.messages if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 1)
+        self.assertIn("invalid JSON arguments", tool_msgs[0]["content"])
+
+    def test_agent_nudges_on_empty_and_failed_stop(self) -> None:
+        mm = mock.MagicMock()
+        mm.chat_completion.side_effect = [
+            ChatResponse(
+                content="",
+                tool_calls=[{"id": "c1", "function": {"name": "read_file", "arguments": '{"path": "missing.txt"}'}}],
+            ),
+            ChatResponse(content=""),
+            ChatResponse(content="Sorry, that file doesn't exist."),
+            ChatResponse(content="Checked the workspace and summarized what is actually here."),
+        ]
+        agent = LocalAgent(self.ws, Config(auto_approve=True, ctx_size=4096), mm, mock.MagicMock())
+        out = agent.run_turn("read missing.txt")
+        self.assertEqual(out, "Checked the workspace and summarized what is actually here.")
+        self.assertEqual(mm.chat_completion.call_count, 4)
 
 
 if __name__ == "__main__":

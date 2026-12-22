@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import platform
+import re
 import threading
 from pathlib import Path
 from typing import Any, Callable
@@ -16,6 +17,20 @@ from .config import Config
 from .memory import ContextManager, PersistentMemory
 from .model_manager import GenerationCancelled, ModelManager
 from .tools import TOOL_SCHEMAS, ToolExecutor
+
+
+def _looks_like_tool_failure(result: str) -> bool:
+    if not result:
+        return False
+    stripped = result.lstrip()
+    if stripped.startswith(("Error", "Invalid ", "Unknown tool", "Loop guard:")):
+        return True
+    low = stripped.lower()
+    if "(timed out" in low or "command timed out" in low:
+        return True
+    if re.search(r"exit code:\s*[1-9]\d*", low):
+        return True
+    return False
 
 
 def build_system_prompt(workspace: Path, memory: PersistentMemory) -> str:
@@ -129,6 +144,10 @@ class LocalAgent:
         final_text = ""
         tool_parse_retries = 0
         ctx_retries = 0
+        empty_retries = 0
+        fail_nudges = 0
+        last_step_failed = False
+        ran_tool_this_turn = False
         last_tool_sig = ""
         repeat_count = 0
         for step in range(self.config.max_agent_steps):
@@ -236,16 +255,97 @@ class LocalAgent:
             final_text = resp.content
 
             if not resp.tool_calls:
+                content_stripped = (resp.content or "").strip()
+                if (
+                    ran_tool_this_turn
+                    and not content_stripped
+                    and empty_retries < 2
+                    and not self.cancel_event.is_set()
+                ):
+                    empty_retries += 1
+                    if self.on_status_cb:
+                        self.on_status_cb(
+                            f"Model returned empty after tool call; nudging to continue ({empty_retries}/2)..."
+                        )
+                    self.console.print(
+                        f"[yellow]Model returned empty after tool call; nudging to continue ({empty_retries}/2)...[/yellow]"
+                    )
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "Continue from the previous tool result — either call the next tool "
+                                "to complete the task, or summarize what you found."
+                            ),
+                        }
+                    )
+                    continue
+                if (
+                    last_step_failed
+                    and fail_nudges < 1
+                    and not self.cancel_event.is_set()
+                    and len(content_stripped) < 350
+                    and "?" not in content_stripped
+                ):
+                    fail_nudges += 1
+                    if self.on_status_cb:
+                        self.on_status_cb("Tool call failed; nudging model to recover (1/1)...")
+                    self.console.print(
+                        "[yellow]Tool call failed and model stopped; nudging it to retry...[/yellow]"
+                    )
+                    self.messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "The previous tool call failed. Do not stop here — inspect the error "
+                                "and try a different approach or corrected arguments to keep making progress."
+                            ),
+                        }
+                    )
+                    continue
                 break
 
+            empty_retries = 0
+            ran_tool_this_turn = True
+            last_step_failed = False
             for tc in resp.tool_calls:
                 fn = tc.get("function", {})
                 name = fn.get("name", "")
                 raw_args = fn.get("arguments", "{}")
+                parse_err: str | None = None
                 try:
                     args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
-                except json.JSONDecodeError:
+                except json.JSONDecodeError as e:
                     args = {}
+                    parse_err = str(e)
+                else:
+                    if not isinstance(args, dict):
+                        parse_err = f"expected JSON object, got {type(args).__name__}"
+                        args = {}
+
+                if parse_err is not None:
+                    self.console.print(f"[yellow]  -> tool: {name} (invalid JSON args: {parse_err})[/yellow]")
+                    if self.on_status_cb:
+                        self.on_status_cb(f"Invalid JSON args for {name}; asking model to retry...")
+                    if self.on_tool_cb:
+                        self.on_tool_cb(name, {"_invalid_json": str(raw_args)[:200]})
+                    result = (
+                        f"Error: invalid JSON arguments for `{name}` ({parse_err}). "
+                        "Reissue the tool call with valid JSON matching the schema. "
+                        "For large `write_file` contents, write ~80 lines first then use `append=true`."
+                    )
+                    last_step_failed = True
+                    if self.on_tool_result_cb:
+                        self.on_tool_result_cb(name, args, result)
+                    self.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.get("id", "call_0"),
+                            "name": name,
+                            "content": result,
+                        }
+                    )
+                    continue
 
                 self.console.print(f"[dim]  -> tool: {name}({json.dumps(args)[:120]})[/dim]")
                 if self.on_status_cb:
@@ -274,6 +374,8 @@ class LocalAgent:
                     )
                 else:
                     result = self.tools.execute(name, args)
+                if _looks_like_tool_failure(result):
+                    last_step_failed = True
                 if self.on_tool_result_cb:
                     self.on_tool_result_cb(name, args, result)
                 self.messages.append(
