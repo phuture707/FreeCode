@@ -12,6 +12,7 @@ from localcode.agent import LocalAgent, _looks_like_tool_failure
 from localcode.config import Config, canonical_model_key
 from localcode.memory import ContextManager, PersistentMemory, truncate_tool_output
 from localcode.model_manager import ChatResponse, parse_fallback_tool_calls
+from localcode.repomap import brief_summary_line, get_or_refresh_project_brief
 from localcode.tools import ToolExecutor
 from localcode.updater import apply_update, get_app_repo_dir
 
@@ -188,6 +189,59 @@ class TestLocalCode(unittest.TestCase):
         ok, msg = apply_update(self.ws)
         self.assertFalse(ok)
         self.assertIn("not a git repo", msg)
+
+    def test_agent_max_steps_reports_visible_message(self) -> None:
+        mm = mock.MagicMock()
+        mm.chat_completion.side_effect = [
+            ChatResponse(
+                content="",
+                tool_calls=[{"id": f"c{i}", "function": {"name": "list_dir", "arguments": '{"path": "."}'}}],
+            )
+            for i in range(2)
+        ]
+        agent = LocalAgent(self.ws, Config(auto_approve=True, ctx_size=4096, max_agent_steps=2), mm, mock.MagicMock())
+        out = agent.run_turn("keep listing")
+        self.assertIn("reached max agent steps (2)", out)
+
+    def test_agent_detects_alternating_tool_cycle(self) -> None:
+        mm = mock.MagicMock()
+        responses = []
+        for i in range(10):
+            target = "a.txt" if i % 2 == 0 else "b.txt"
+            responses.append(
+                ChatResponse(
+                    content="",
+                    tool_calls=[
+                        {"id": f"c{i}", "function": {"name": "read_file", "arguments": f'{{"path": "{target}"}}'}}
+                    ],
+                )
+            )
+        mm.chat_completion.side_effect = responses
+        agent = LocalAgent(self.ws, Config(auto_approve=True, ctx_size=4096, max_agent_steps=10), mm, mock.MagicMock())
+        out = agent.run_turn("check files")
+        self.assertIn("repeating tool-call loop", out)
+
+    def test_project_brief_auto_caches_and_refreshes(self) -> None:
+        (self.ws / "Cargo.toml").write_text(
+            '[package]\nname = "demo_game"\n[dependencies]\nbevy = "0.16"\n', encoding="utf-8"
+        )
+        src = self.ws / "src"
+        src.mkdir()
+        (src / "main.rs").write_text("pub struct AppState {}\npub fn main() {}\n", encoding="utf-8")
+        (self.ws / "AGENTS.md").write_text("Run cargo check before done.", encoding="utf-8")
+
+        brief = get_or_refresh_project_brief(self.ws)
+        self.assertIn("Rust/Cargo (demo_game)", brief)
+        self.assertIn("bevy 0.16", brief)
+        self.assertIn("Run cargo check before done.", brief)
+        self.assertIn("src/main.rs: struct AppState, fn main", brief)
+        self.assertTrue((self.ws / ".localcode" / "project_brief.md").is_file())
+        self.assertIn("demo_game", brief_summary_line(brief))
+
+        # Adding a new file invalidates the fingerprint and auto-refreshes
+        (src / "player.rs").write_text("pub fn move_player() {}\n", encoding="utf-8")
+        refreshed = get_or_refresh_project_brief(self.ws)
+        self.assertIn("src/player.rs: fn move_player", refreshed)
 
 
 if __name__ == "__main__":

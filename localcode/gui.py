@@ -27,6 +27,7 @@ from . import __version__
 from .agent import LocalAgent
 from .config import GLOBAL_DIR, MODEL_OVERRIDABLE_FIELDS, Config, canonical_model_key, get_central_models_dir
 from .model_manager import ModelManager, find_gguf_files, list_ollama_models
+from .repomap import brief_summary_line
 from .tools import IGNORE_DIRS, TOOL_SCHEMAS
 from .updater import UpdateInfo, apply_update, check_for_updates, spawn_restart
 
@@ -343,6 +344,7 @@ class LocalCodeGUI:
         self.ws_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
         self.ws_combo.bind("<<ComboboxSelected>>", lambda _e: self._switch_workspace(Path(self.ws_var.get())))
         ttk.Button(ws_bar, text="Browse...", command=self._choose_workspace).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(ws_bar, text="Brief", command=self._open_brief_dialog).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(ws_bar, text="Memory", command=self._open_memory_dialog).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(ws_bar, text="Compact", command=self._compact_now).pack(side=tk.LEFT, padx=(0, 8))
         self.auto_var = tk.BooleanVar(value=self.config.auto_approve)
@@ -525,6 +527,8 @@ class LocalCodeGUI:
             "or click 'Load Active Model' above and start chatting.\n",
             "sys",
         )
+        if self.agent.project_brief:
+            self._append_chat(f"Auto-brief: {brief_summary_line(self.agent.project_brief)}\n", "sys")
 
     def _build_models_tab(self) -> None:
         paned = ttk.PanedWindow(self.tab_models, orient=tk.HORIZONTAL)
@@ -1154,8 +1158,40 @@ class LocalCodeGUI:
         self.chat_log.delete("1.0", tk.END)
         self.chat_log.configure(state=tk.DISABLED)
         self._append_chat(f"Workspace switched to {self.workspace} (new conversation started).\n", "sys")
+        if self.agent.project_brief:
+            self._append_chat(f"Auto-brief: {brief_summary_line(self.agent.project_brief)}\n", "sys")
         self._update_status_bar()
         self._refresh_ws_files_async()
+
+    def _open_brief_dialog(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title(f"Project Brief — {self.workspace.name}")
+        win.geometry("760x500")
+        win.configure(bg="#0f1115")
+
+        top = ttk.Frame(win, padding=(10, 8))
+        top.pack(fill=tk.X)
+        ttk.Label(
+            top,
+            text="Auto-generated & cached at .localcode/project_brief.md (auto-refreshes when files change):",
+        ).pack(side=tk.LEFT)
+
+        txt = scrolledtext.ScrolledText(
+            win, wrap=tk.WORD, bg="#0d1117", fg="#e6edf3", font=("Consolas", 9), padx=10, pady=8
+        )
+        txt.pack(fill=tk.BOTH, expand=True, padx=10, pady=(0, 10))
+
+        def load_brief(force: bool) -> None:
+            brief = self.agent.refresh_project_brief(force=force)
+            txt.configure(state=tk.NORMAL)
+            txt.delete("1.0", tk.END)
+            txt.insert(tk.END, brief or "(empty workspace)")
+            txt.configure(state=tk.DISABLED)
+
+        ttk.Button(top, text="Refresh Now", style="Accent.TButton", command=lambda: load_brief(True)).pack(
+            side=tk.RIGHT
+        )
+        load_brief(False)
 
     def _choose_workspace(self) -> None:
         d = filedialog.askdirectory(title="Select Workspace Folder", initialdir=str(self.workspace))

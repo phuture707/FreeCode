@@ -16,6 +16,7 @@ from rich.syntax import Syntax
 from .config import Config
 from .memory import ContextManager, PersistentMemory
 from .model_manager import GenerationCancelled, ModelManager
+from .repomap import get_or_refresh_project_brief
 from .tools import TOOL_SCHEMAS, ToolExecutor
 
 
@@ -33,13 +34,20 @@ def _looks_like_tool_failure(result: str) -> bool:
     return False
 
 
-def build_system_prompt(workspace: Path, memory: PersistentMemory) -> str:
+def build_system_prompt(workspace: Path, memory: PersistentMemory, project_brief: str = "") -> str:
     mem_block = memory.format_for_system_prompt()
+    brief_block = (
+        f"\n\n<project_brief>\n{project_brief}\n</project_brief>"
+        if project_brief
+        else ""
+    )
     return (
         "You are localcode, a local-first AI assistant for coding and general local file tasks.\n"
         f"Workspace: {workspace}\n"
-        f"OS: {platform.system()} {platform.release()}\n\n"
+        f"OS: {platform.system()} {platform.release()}"
+        f"{brief_block}\n\n"
         "Guidelines:\n"
+        "- Use the <project_brief> above to jump straight to the right files without re-listing the whole repo.\n"
         "- Always read files with `read_file` before editing them.\n"
         "- Prefer `edit_file` for targeted changes to existing files and `write_file` for new files.\n"
         "- Keep each `write_file` / `edit_file` call concise (under ~100 lines); for larger files, write part 1 and use `write_file(..., append=true)` or `edit_file` in small chunks.\n"
@@ -81,6 +89,7 @@ class LocalAgent:
         self._steer_lock = threading.Lock()
         self._steer_queue: list[str] = []
         self.memory = PersistentMemory(self.workspace)
+        self.project_brief = get_or_refresh_project_brief(self.workspace)
         self.context = ContextManager(config)
         self.tools = ToolExecutor(
             workspace=self.workspace,
@@ -110,12 +119,22 @@ class LocalAgent:
 
     def reset_conversation(self) -> None:
         self.messages = [
-            {"role": "system", "content": build_system_prompt(self.workspace, self.memory)}
+            {
+                "role": "system",
+                "content": build_system_prompt(self.workspace, self.memory, self.project_brief),
+            }
         ]
 
     def refresh_system_prompt(self) -> None:
         if self.messages and self.messages[0].get("role") == "system":
-            self.messages[0]["content"] = build_system_prompt(self.workspace, self.memory)
+            self.messages[0]["content"] = build_system_prompt(
+                self.workspace, self.memory, self.project_brief
+            )
+
+    def refresh_project_brief(self, force: bool = True) -> str:
+        self.project_brief = get_or_refresh_project_brief(self.workspace, force=force)
+        self.refresh_system_prompt()
+        return self.project_brief
 
     def _confirm_action(self, title: str, preview: str) -> bool:
         self.console.print()
@@ -150,6 +169,8 @@ class LocalAgent:
         ran_tool_this_turn = False
         last_tool_sig = ""
         repeat_count = 0
+        recent_sigs: list[str] = []
+        cycle_hits = 0
         for step in range(self.config.max_agent_steps):
             if self.cancel_event.is_set():
                 return final_text or "Stopped by user."
@@ -356,21 +377,41 @@ class LocalAgent:
                     self.on_tool_cb(name, args)
 
                 sig = f"{name}:{json.dumps(args, sort_keys=True)}"
+                recent_sigs.append(sig)
+                if len(recent_sigs) > 12:
+                    del recent_sigs[:-12]
+
                 if sig == last_tool_sig:
                     repeat_count += 1
                 else:
                     last_tool_sig = sig
                     repeat_count = 1
 
+                is_cycle = False
+                for period in (2, 3):
+                    if len(recent_sigs) >= period * 2:
+                        if recent_sigs[-period:] == recent_sigs[-period * 2 : -period]:
+                            is_cycle = True
+                            break
+                if is_cycle:
+                    cycle_hits += 1
+                else:
+                    cycle_hits = 0
+
                 if repeat_count >= 4:
                     return (
                         f"Stopped: model repeated `{name}({json.dumps(args)[:120]})` {repeat_count} times in a row. "
                         "Try giving it a hint or switching to a more capable model."
                     )
-                if repeat_count >= 3:
+                if cycle_hits >= 3:
+                    return (
+                        f"Stopped: model got stuck in a repeating tool-call loop ending with `{name}({json.dumps(args)[:120]})`. "
+                        "Try giving it a hint, increasing `ctx_size` / `max_tool_output_chars`, or switching to a larger quant."
+                    )
+                if repeat_count >= 3 or cycle_hits >= 2:
                     result = (
-                        f"Loop guard: you just ran `{name}` with these exact arguments {repeat_count} times in a row. "
-                        "Do NOT repeat the exact same call — try a different command, path, or timeout."
+                        f"Loop guard: you are repeating `{name}` with the same arguments in a loop. "
+                        "Do NOT repeat this call — try a different approach or stop and summarize what you found."
                     )
                 else:
                     result = self.tools.execute(name, args)
@@ -387,8 +428,11 @@ class LocalAgent:
                     }
                 )
         else:
-            self.console.print(
-                f"[yellow]Reached max agent steps ({self.config.max_agent_steps}).[/yellow]"
+            msg = (
+                f"Stopped: reached max agent steps ({self.config.max_agent_steps}) before finishing. "
+                "Type `continue` to keep going, or raise `max_agent_steps` in your config."
             )
+            self.console.print(f"[yellow]{msg}[/yellow]")
+            return f"{final_text}\n\n{msg}".strip() if final_text else msg
 
         return final_text
