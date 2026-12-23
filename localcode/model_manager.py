@@ -352,7 +352,7 @@ class ModelManager:
         ]
         kv_type = (getattr(self.config, "kv_cache_type", "") or "").strip().lower()
         if kv_type and kv_type != "f16":
-            cmd.extend(["--ctk", kv_type, "--ctv", kv_type])
+            cmd.extend(["--cache-type-k", kv_type, "--cache-type-v", kv_type])
         if "qwen4" in gguf_path.name.lower():
             cmd.extend(["-ot", "per_layer_token_embd=CPU"])
         if self.config.threads > 0:
