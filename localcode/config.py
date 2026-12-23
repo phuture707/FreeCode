@@ -21,6 +21,7 @@ def get_central_models_dir() -> Path:
 
 MODEL_OVERRIDABLE_FIELDS: dict[str, type] = {
     "ctx_size": int,
+    "kv_cache_type": str,
     "gpu_layers": int,
     "threads": int,
     "temperature": float,
@@ -74,7 +75,8 @@ class Config:
 
     # llama-server / model resource settings
     llama_server_port: int = 8089
-    ctx_size: int = 16384
+    ctx_size: int = 32768
+    kv_cache_type: str = "q8_0"  # "q8_0" (half VRAM) | "f16" | "q4_0"
     gpu_layers: int = -1  # -1 = offload all layers to GPU
     threads: int = 0      # 0 = auto
     temperature: float = 0.2
@@ -83,12 +85,12 @@ class Config:
     # Memory management
     compact_threshold: float = 0.82  # trigger compaction at 82% of available prompt budget
     keep_recent_turns: int = 3       # keep last N user/assistant turns uncompacted
-    max_tool_output_chars: int = 24000
+    max_tool_output_chars: int = 40000
     auto_unload_on_exit: bool = True
 
     # Safety & UX
     auto_approve: bool = False
-    max_agent_steps: int = 25
+    max_agent_steps: int = 50
     extra_model_dirs: list[str] = field(default_factory=list)
 
     # Per-model overrides: { "<model_key>": { "ctx_size": 16384, ... } }

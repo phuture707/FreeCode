@@ -551,6 +551,7 @@ class LocalCodeGUI:
         )
         ttk.Button(btn_col, text="Set as Default Model", command=self._set_selected_default).pack(fill=tk.X, pady=2)
         ttk.Button(btn_col, text="Browse .gguf File...", command=self._browse_gguf).pack(fill=tk.X, pady=2)
+        ttk.Button(btn_col, text="Delete Selected Model", command=self._delete_selected_model).pack(fill=tk.X, pady=2)
         ttk.Button(btn_col, text="Refresh List", command=self._refresh_model_list).pack(fill=tk.X, pady=2)
 
         # Right: per-model settings editor
@@ -589,11 +590,11 @@ class LocalCodeGUI:
         tips = ttk.Labelframe(right, text="Tuning Tips (What to Tweak if You Hit Issues)", padding=8)
         tips.pack(fill=tk.X, pady=(4, 0))
         tips_text = (
-            "• ctx_size (context window, use multiples of 512/1024): Raise (e.g. 16384 or 20480) for multi-file coding;\n"
-            "  lower (8192 or 12288) if generation crawls because VRAM spilled into system RAM.\n"
-            "• max_tokens: Max tokens per reply/tool call (default 8192). Raise (12288–16384) if big file writes get cut off.\n"
-            "• max_tool_output_chars: Max chars kept per read_file/command (default 24000). Raise if file reads/logs truncate.\n"
-            "• max_agent_steps: Max tool steps per turn before stopping (default 25). Raise (e.g. 50–80) for big multi-file tasks.\n"
+            "• ctx_size (default 32768, multiples of 512/1024): Larger keeps more context; lower if VRAM spills to RAM.\n"
+            "• kv_cache_type (default q8_0): Quantized KV cache. 'q8_0' cuts context VRAM in half; 'q4_0' saves even more; 'f16' full precision.\n"
+            "• max_tokens (default 8192): Max tokens per reply/tool call. Raise (12288–16384) if big file writes get cut off.\n"
+            "• max_tool_output_chars (default 40000): Max chars kept per read_file/command. Raise if file reads/logs truncate.\n"
+            "• max_agent_steps (default 50): Max tool steps per turn before stopping. Raise (e.g. 80–100) for big multi-file tasks.\n"
             "• compact_threshold: When history compacts (default 0.82 = 82%). Raise (0.85–0.90) if earlier reads trim too soon;\n"
             "  lower (0.65–0.75) if you hit context-overflow errors.\n"
             "• gpu_layers: -1 puts all layers on GPU; set lower (e.g. 25) to split across GPU + RAM if a model won't fit.\n"
@@ -879,12 +880,16 @@ class LocalCodeGUI:
         self._update_status_bar()
 
         def worker() -> None:
+            # 1) Populate local GGUF list immediately (~10ms) without waiting on nvidia-smi or Ollama timeout
+            ggufs_raw = find_gguf_files(self.config.extra_model_dirs, self.workspace)
+            ggufs = [(g, _gguf_total_gb(g)) for g in ggufs_raw]
+            self.ui_queue.put(("ggufs_ready", ggufs))
+
+            # 2) Then probe GPU specs, llama-server, and Ollama in the background
             gpu_name, vram_gb, cuda_ver, ram_gb = detect_system_specs()
             llama = find_llama_server_path()
             ollama_bin = shutil.which("ollama")
             ollamas = list_ollama_models() if ollama_bin else []
-            ggufs_raw = find_gguf_files(self.config.extra_model_dirs, self.workspace)
-            ggufs = [(g, _gguf_total_gb(g)) for g in ggufs_raw]
             self.ui_queue.put(
                 (
                     "env_and_models_ready",
@@ -893,6 +898,87 @@ class LocalCodeGUI:
             )
 
         threading.Thread(target=worker, daemon=True).start()
+
+    def _populate_model_listbox(self, ggufs: list[tuple[Path, float]], ollamas: list[dict[str, Any]]) -> None:
+        self.model_listbox.delete(0, tk.END)
+        self._model_choices.clear()
+        for g, sz_gb in ggufs:
+            label = f"[GGUF] {g.name} ({sz_gb:.1f} GB)" if sz_gb > 0 else f"[GGUF] {g.name}"
+            self._model_choices.append((label, str(g)))
+            self.model_listbox.insert(tk.END, label)
+        for m in ollamas:
+            name = m.get("name", "")
+            if name:
+                sz_gb = (m.get("size") or 0) / (1024**3)
+                label = f"[Ollama] {name} ({sz_gb:.1f} GB)" if sz_gb > 0 else f"[Ollama] {name}"
+                self._model_choices.append((label, name))
+                self.model_listbox.insert(tk.END, label)
+
+    def _delete_selected_model(self) -> None:
+        choice = self._selected_choice()
+        if not choice:
+            messagebox.showwarning("Select Model", "Select a local GGUF model in the list first.", parent=self.root)
+            return
+        if not choice.lower().endswith(".gguf"):
+            messagebox.showinfo(
+                "Ollama Model",
+                f"'{choice}' is managed by Ollama.\nDelete it with:  ollama rm {choice}",
+                parent=self.root,
+            )
+            return
+        path = Path(choice)
+        if not path.is_file():
+            messagebox.showwarning("File Missing", f"File not found:\n{path}", parent=self.root)
+            self._refresh_model_list()
+            return
+
+        # Group split shards if deleting part 1 of N
+        to_delete = [path]
+        m_split = re.search(r"-(\d{5})-of-(\d{5})\.gguf$", path.name, flags=re.I)
+        if m_split:
+            total = int(m_split.group(2))
+            for i in range(1, total + 1):
+                shard = path.with_name(
+                    re.sub(r"-(\d{5})-of-(\d{5}\.gguf)$", rf"-{i:05d}-of-\2", path.name, flags=re.I)
+                )
+                if shard.is_file() and shard not in to_delete:
+                    to_delete.append(shard)
+
+        total_gb = sum(p.stat().st_size for p in to_delete if p.is_file()) / (1024**3)
+        names = "\n".join(f"• {p.name}" for p in to_delete)
+        if not messagebox.askyesno(
+            "Delete Model from Disk",
+            f"Permanently delete {len(to_delete)} file(s) ({total_gb:.2f} GB)?\n\n{names}",
+            parent=self.root,
+        ):
+            return
+
+        # Unload if this model is currently running
+        try:
+            if self.config.gguf_path and Path(self.config.gguf_path).resolve() == path.resolve():
+                self.model_manager.unload()
+                self.config.gguf_path = ""
+                self.config.save_global()
+        except Exception:
+            pass
+
+        errors: list[str] = []
+        for p in to_delete:
+            try:
+                p.unlink()
+            except OSError as exc:
+                errors.append(f"{p.name}: {exc}")
+
+        key = canonical_model_key(str(path))
+        if key in self.config.model_configs:
+            self.config.model_configs.pop(key, None)
+            self.config.save_global()
+
+        if errors:
+            messagebox.showerror("Delete Error", "\n".join(errors), parent=self.root)
+        else:
+            self._append_chat(f"Deleted model from disk: {path.name} ({total_gb:.2f} GB freed)\n", "sys")
+        self._refresh_model_list()
 
     def _refresh_env_status(self) -> None:
         self._refresh_env_and_models_async()
@@ -924,20 +1010,7 @@ class LocalCodeGUI:
         )
         self.env_labels["models"].set(f"{len(ggufs)} .gguf file(s) found" if ggufs else "None found yet")
         self._update_status_bar()
-
-        self.model_listbox.delete(0, tk.END)
-        self._model_choices.clear()
-        for g, sz_gb in ggufs:
-            label = f"[GGUF] {g.name} ({sz_gb:.1f} GB)" if sz_gb > 0 else f"[GGUF] {g.name}"
-            self._model_choices.append((label, str(g)))
-            self.model_listbox.insert(tk.END, label)
-        for m in ollamas:
-            name = m.get("name", "")
-            if name:
-                sz_gb = (m.get("size") or 0) / (1024**3)
-                label = f"[Ollama] {name} ({sz_gb:.1f} GB)" if sz_gb > 0 else f"[Ollama] {name}"
-                self._model_choices.append((label, name))
-                self.model_listbox.insert(tk.END, label)
+        self._populate_model_listbox(ggufs, ollamas)
 
     def _load_config_form(self, model_id: str) -> None:
         key = canonical_model_key(model_id) or "default"
@@ -1822,6 +1895,11 @@ class LocalCodeGUI:
                             self.hf_status_var.set(f"{repo_id}: {len(files)} GGUF option(s).")
                         else:
                             self.hf_status_var.set(f"Repo error: {data}")
+                    elif kind == "ggufs_ready":
+                        self.env_labels["models"].set(
+                            f"{len(payload)} .gguf file(s) found" if payload else "None found yet"
+                        )
+                        self._populate_model_listbox(payload, [])
                     elif kind == "env_and_models_ready":
                         self._apply_env_and_models(*payload)
                     elif kind == "vram_update":

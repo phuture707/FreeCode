@@ -80,7 +80,7 @@ def find_gguf_files(extra_dirs: list[str] | None = None, workspace: Path | None 
 def list_ollama_models(base_url: str = "http://127.0.0.1:11434") -> list[dict[str, Any]]:
     """Query local Ollama daemon for installed models."""
     try:
-        resp = httpx.get(f"{base_url.rstrip('/')}/api/tags", timeout=2.5)
+        resp = httpx.get(f"{base_url.rstrip('/')}/api/tags", timeout=0.6)
         if resp.status_code == 200:
             return resp.json().get("models", [])
     except Exception:
@@ -350,6 +350,9 @@ class ModelManager:
             "-fa", "on",
             "--jinja",
         ]
+        kv_type = (getattr(self.config, "kv_cache_type", "") or "").strip().lower()
+        if kv_type and kv_type != "f16":
+            cmd.extend(["--ctk", kv_type, "--ctv", kv_type])
         if "qwen4" in gguf_path.name.lower():
             cmd.extend(["-ot", "per_layer_token_embd=CPU"])
         if self.config.threads > 0:
