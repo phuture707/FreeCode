@@ -11,7 +11,7 @@ import localcode.config as cfg_mod
 from localcode.agent import LocalAgent, _looks_like_tool_failure
 from localcode.config import Config, canonical_model_key
 from localcode.memory import ContextManager, PersistentMemory, truncate_tool_output
-from localcode.model_manager import ChatResponse, parse_fallback_tool_calls
+from localcode.model_manager import ChatResponse, GenerationCancelled, parse_fallback_tool_calls
 from localcode.repomap import brief_summary_line, get_or_refresh_project_brief
 from localcode.tools import ToolExecutor
 from localcode.updater import apply_update, get_app_repo_dir
@@ -242,6 +242,76 @@ class TestLocalCode(unittest.TestCase):
         (src / "player.rs").write_text("pub fn move_player() {}\n", encoding="utf-8")
         refreshed = get_or_refresh_project_brief(self.ws)
         self.assertIn("src/player.rs: fn move_player", refreshed)
+
+    def test_edit_file_normalized_and_closest_match(self) -> None:
+        self.tools.execute(
+            "write_file",
+            {"path": "sample.py", "content": "def calc():\n    x = 1   \n    y = 2\n    return x + y\n"},
+        )
+        # 1) Line-number prefixes copied from read_file
+        res1 = self.tools.execute(
+            "edit_file",
+            {"path": "sample.py", "old_text": "2:     x = 1\n3:     y = 2", "new_text": "2:     x = 10\n3:     y = 2"},
+        )
+        self.assertIn("successfully", res1)
+        self.assertIn("stripped line-number prefixes", res1)
+
+        # 2) Indent-flexible match
+        res2 = self.tools.execute(
+            "edit_file",
+            {"path": "sample.py", "old_text": "x = 10\ny = 2", "new_text": "x = 20\ny = 3"},
+        )
+        self.assertIn("successfully", res2)
+        self.assertIn("adjusted indentation", res2)
+        content = (self.ws / "sample.py").read_text(encoding="utf-8")
+        self.assertIn("    x = 20\n    y = 3", content)
+
+        # 3) Missing block returns closest-match lines with line numbers
+        res3 = self.tools.execute(
+            "edit_file",
+            {"path": "sample.py", "old_text": "    x = 999\n    y = 3\n    return x + y", "new_text": "    return 0"},
+        )
+        self.assertIn("Closest match is lines", res3)
+        self.assertIn("2:", res3)
+
+    def test_agent_stops_on_repeated_edit_failures_same_file(self) -> None:
+        (self.ws / "app.py").write_text("alpha = 1\nbeta = 2\n", encoding="utf-8")
+        mm = mock.MagicMock()
+        mm.chat_completion.side_effect = [
+            ChatResponse(
+                content="",
+                tool_calls=[
+                    {
+                        "id": f"c{i}",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": f'{{"path": "app.py", "old_text": "wrong_{i}", "new_text": "ok"}}',
+                        },
+                    }
+                ],
+            )
+            for i in range(6)
+        ]
+        agent = LocalAgent(self.ws, Config(auto_approve=True, ctx_size=4096, max_agent_steps=10), mm, mock.MagicMock())
+        out = agent.run_turn("fix app.py")
+        self.assertIn("failed 4 times on `app.py`", out)
+
+    def test_agent_interrupt_and_steer(self) -> None:
+        mm = mock.MagicMock()
+        agent = LocalAgent(self.ws, Config(auto_approve=True, ctx_size=4096, max_agent_steps=5), mm, mock.MagicMock())
+
+        def fake_chat(messages, **_kwargs):
+            if mm.chat_completion.call_count == 1:
+                agent.interrupt_with_note("Stop editing A and check B instead")
+                raise GenerationCancelled("Stopped by user.")
+            return ChatResponse(content="Switched to B as requested.")
+
+        mm.chat_completion.side_effect = fake_chat
+        out = agent.run_turn("edit A")
+        self.assertEqual(out, "Switched to B as requested.")
+        self.assertTrue(
+            any("URGENT USER INTERRUPT" in str(m.get("content", "")) for m in agent.messages)
+        )
 
 
 if __name__ == "__main__":

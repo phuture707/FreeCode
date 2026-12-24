@@ -418,6 +418,11 @@ class ModelManager:
             "--n-gpu-layers", str(self.config.gpu_layers),
             "-fa", "on",
             "--jinja",
+            "--min-p", "0.05",
+            "--dry-multiplier", "0.4",
+            "--dry-base", "1.75",
+            "--dry-allowed-length", "6",
+            "--dry-penalty-last-n", "512",
         ]
         kv_type = (getattr(self.config, "kv_cache_type", "") or "").strip().lower()
         if kv_type and kv_type != "f16":

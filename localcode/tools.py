@@ -257,6 +257,112 @@ class ToolExecutor:
         p.write_text(new_full, encoding="utf-8")
         return f"{'Appended' if append else 'Wrote'} {len(content)} characters to {p}."
 
+    def _find_closest_block(self, lines: list[str], needle_lines: list[str]) -> tuple[int, int, float]:
+        """Return (1-based start, 1-based end, similarity) of the closest line window in lines."""
+        n = len(needle_lines)
+        if not lines or n == 0:
+            return (1, 0, 0.0)
+        needle_norm = "\n".join(l.strip() for l in needle_lines)
+        if not needle_norm.strip():
+            return (1, 0, 0.0)
+        win = min(n, len(lines))
+        best_ratio = 0.0
+        best_start = 0
+        for i in range(0, len(lines) - win + 1):
+            cand_norm = "\n".join(l.strip() for l in lines[i : i + win])
+            r = difflib.SequenceMatcher(None, needle_norm, cand_norm).ratio()
+            if r > best_ratio:
+                best_ratio = r
+                best_start = i
+        return (best_start + 1, best_start + win, best_ratio)
+
+    def _strip_line_number_prefixes(self, text: str) -> str | None:
+        raw_lines = text.splitlines()
+        non_empty = [l for l in raw_lines if l.strip()]
+        if not non_empty:
+            return None
+        pat = re.compile(r"^\s*\d+:\s?")
+        if not all(pat.match(l) for l in non_empty):
+            return None
+        return "\n".join(pat.sub("", l, count=1) for l in raw_lines)
+
+    def _match_and_replace(self, current: str, old_text: str, new_text: str) -> tuple[str | None, str]:
+        """Try exact, line-ending/trailing-ws normalized, and indent-flexible replacement.
+        Returns (updated_text_or_None, note_or_error).
+        """
+        # Tier 1: exact match
+        count = current.count(old_text)
+        if count == 1:
+            return current.replace(old_text, new_text, 1), ""
+        if count > 1:
+            return None, f"old_text matched {count} times. Provide more surrounding lines so it is unique."
+
+        # Detect dominant line ending
+        eol = "\r\n" if "\r\n" in current else "\n"
+        cur_lf = current.replace("\r\n", "\n")
+        old_lf = old_text.replace("\r\n", "\n")
+        new_lf = new_text.replace("\r\n", "\n")
+
+        # Tier 2: LF-normalized exact match
+        if old_lf != old_text:
+            c2 = cur_lf.count(old_lf)
+            if c2 == 1:
+                return cur_lf.replace(old_lf, new_lf, 1).replace("\n", eol), " (normalized line endings)"
+            if c2 > 1:
+                return None, f"old_text matched {c2} times. Provide more surrounding lines so it is unique."
+
+        # Tier 3: trailing-whitespace-insensitive line-block match
+        cur_lines = cur_lf.splitlines()
+        old_lines = old_lf.splitlines()
+        new_lines = new_lf.splitlines()
+        if old_lines:
+            old_r = [l.rstrip() for l in old_lines]
+            hits: list[int] = []
+            for i in range(0, len(cur_lines) - len(old_r) + 1):
+                if [l.rstrip() for l in cur_lines[i : i + len(old_r)]] == old_r:
+                    hits.append(i)
+            if len(hits) == 1:
+                i = hits[0]
+                out_lines = cur_lines[:i] + new_lines + cur_lines[i + len(old_r) :]
+                trailing_nl = "\n" if cur_lf.endswith("\n") else ""
+                return ("\n".join(out_lines) + trailing_nl).replace("\n", eol), " (normalized trailing whitespace)"
+            if len(hits) > 1:
+                return None, f"old_text matched {len(hits)} times (ignoring trailing spaces). Add surrounding lines."
+
+        # Tier 4: indent-flexible line-block match (preserves file's base indentation)
+        if old_lines:
+            def strip_common_indent(ls: list[str]) -> tuple[list[str], int]:
+                indents = [len(l) - len(l.lstrip(" \t")) for l in ls if l.strip()]
+                min_ind = min(indents) if indents else 0
+                return [l[min_ind:].rstrip() if len(l) >= min_ind else l.rstrip() for l in ls], min_ind
+
+            old_ded, old_ind = strip_common_indent(old_lines)
+            non_empty_old = [l for l in old_ded if l]
+            if len(non_empty_old) >= 2 or (len(old_ded) == 1 and len(old_ded[0]) >= 12):
+                ihits: list[tuple[int, str]] = []
+                for i in range(0, len(cur_lines) - len(old_ded) + 1):
+                    win = cur_lines[i : i + len(old_ded)]
+                    win_ded, win_ind = strip_common_indent(win)
+                    if win_ded == old_ded:
+                        # Capture actual leading whitespace prefix from first non-empty line in window
+                        prefix = ""
+                        for wl in win:
+                            if wl.strip():
+                                prefix = wl[:win_ind]
+                                break
+                        ihits.append((i, prefix))
+                if len(ihits) == 1:
+                    i, base_prefix = ihits[0]
+                    new_ded, _ = strip_common_indent(new_lines)
+                    reindented = [(base_prefix + l if l.strip() else "") for l in new_ded]
+                    out_lines = cur_lines[:i] + reindented + cur_lines[i + len(old_ded) :]
+                    trailing_nl = "\n" if cur_lf.endswith("\n") else ""
+                    return ("\n".join(out_lines) + trailing_nl).replace("\n", eol), " (matched with adjusted indentation)"
+                if len(ihits) > 1:
+                    return None, f"old_text matched {len(ihits)} times (ignoring indentation). Add surrounding lines."
+
+        return None, ""
+
     def _tool_edit_file(self, args: dict[str, Any]) -> str:
         p = self.resolve_path(args["path"])
         if not p.is_file():
@@ -264,13 +370,39 @@ class ToolExecutor:
         old_text = args["old_text"]
         new_text = args["new_text"]
         current = p.read_text(encoding="utf-8", errors="replace")
-        count = current.count(old_text)
-        if count == 0:
-            return f"Error: old_text not found in {p}. Read the file first to match exact text."
-        if count > 1:
-            return f"Error: old_text matched {count} times in {p}. Provide more surrounding lines so it is unique."
 
-        updated = current.replace(old_text, new_text, 1)
+        updated, note = self._match_and_replace(current, old_text, new_text)
+
+        # Retry if the model accidentally copied `42: ` line-number prefixes from read_file
+        if updated is None and not note:
+            stripped_old = self._strip_line_number_prefixes(old_text)
+            if stripped_old is not None:
+                stripped_new = self._strip_line_number_prefixes(new_text)
+                cand_new = stripped_new if stripped_new is not None else new_text
+                updated, note2 = self._match_and_replace(current, stripped_old, cand_new)
+                if updated is not None:
+                    note = " (stripped line-number prefixes)" + note2
+
+        if updated is None:
+            if note:
+                return f"Error: {note} File: {p}"
+            cur_lines = current.splitlines()
+            old_lines = old_text.splitlines()
+            s, e, ratio = self._find_closest_block(cur_lines, old_lines)
+            if e >= s and ratio >= 0.45:
+                pad_s = max(1, s - 2)
+                pad_e = min(len(cur_lines), e + 2)
+                snippet = "\n".join(f"{ln}: {cur_lines[ln - 1]}" for ln in range(pad_s, pad_e + 1))
+                return (
+                    f"Error: old_text not found in {p}. "
+                    f"Closest match is lines {s}-{e} ({int(ratio * 100)}% similar). "
+                    f"Copy the exact text below (WITHOUT the `N: ` line numbers) and retry `edit_file`:\n{snippet}"
+                )
+            return (
+                f"Error: old_text not found in {p}. "
+                f"Use `read_file` (with `start_line`/`end_line`) to inspect the exact text before calling `edit_file`."
+            )
+
         diff = "".join(
             difflib.unified_diff(
                 current.splitlines(keepends=True),
@@ -282,7 +414,7 @@ class ToolExecutor:
         if not self._confirm(f"Edit file: {p}", diff[:3000]):
             return "Cancelled by user."
         p.write_text(updated, encoding="utf-8")
-        return f"Edited {p} successfully."
+        return f"Edited {p} successfully{note}."
 
     def _tool_list_dir(self, args: dict[str, Any]) -> str:
         root = self.resolve_path(args.get("path") or ".")

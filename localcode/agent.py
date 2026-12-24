@@ -46,14 +46,15 @@ def build_system_prompt(workspace: Path, memory: PersistentMemory, project_brief
         f"Workspace: {workspace}\n"
         f"OS: {platform.system()} {platform.release()}"
         f"{brief_block}\n\n"
-        "Guidelines:\n"
-        "- Use the <project_brief> above to jump straight to the right files without re-listing the whole repo.\n"
-        "- Always read files with `read_file` before editing them.\n"
-        "- Prefer `edit_file` for targeted changes to existing files and `write_file` for new files.\n"
-        "- Keep each `write_file` / `edit_file` call concise (under ~100 lines); for larger files, write part 1 and use `write_file(..., append=true)` or `edit_file` in small chunks.\n"
-        "- Use `grep_search`, `find_files`, and `list_dir` to explore before making assumptions.\n"
-        "- Use `run_command` to run tests, linters, or builds when verifying changes.\n"
-        "- Use `memory_write` to save important project conventions or user preferences across sessions.\n"
+        "Surgical Mode Guidelines (follow strictly):\n"
+        "- Use <project_brief> above to jump straight to the right file without re-listing the whole repo.\n"
+        "- Make minimal, surgical edits: change ONLY the lines required for the task.\n"
+        "- Always `read_file` before editing. Copy `old_text` VERBATIM (exact text, WITHOUT the `N: ` line-number prefixes) — 3 to 8 lines is ideal.\n"
+        "- If `edit_file` fails once, STOP guessing: use the closest-match lines from the error (or `read_file` a narrow line range) and fix it cleanly.\n"
+        "- Work one step at a time: make 1 targeted edit → verify with `run_command` if needed → move to the next change.\n"
+        "- Keep each `write_file` / `edit_file` call concise (under ~100 lines); for larger new files, write part 1 and use `write_file(..., append=true)`.\n"
+        "- Use `grep_search`, `find_files`, and `list_dir` to locate code instead of guessing paths.\n"
+        "- Use `memory_write` to save important project conventions across sessions.\n"
         "- Be concise, accurate, and report only file paths, symbols, and outputs you actually observed."
         f"{mem_block}"
     )
@@ -86,8 +87,10 @@ class LocalAgent:
         self.on_tool_result_cb = on_tool_result_cb
         self.on_status_cb = on_status_cb
         self.cancel_event = threading.Event()
+        self._interrupt_event = threading.Event()
         self._steer_lock = threading.Lock()
         self._steer_queue: list[str] = []
+        self._interrupt_queue: list[str] = []
         self.memory = PersistentMemory(self.workspace)
         self.project_brief = get_or_refresh_project_brief(self.workspace)
         self.context = ContextManager(config)
@@ -103,6 +106,7 @@ class LocalAgent:
         self.reset_conversation()
 
     def request_stop(self) -> None:
+        self._interrupt_event.clear()
         self.cancel_event.set()
 
     def inject_user_note(self, note: str) -> None:
@@ -111,10 +115,28 @@ class LocalAgent:
             with self._steer_lock:
                 self._steer_queue.append(n)
 
+    def interrupt_with_note(self, note: str) -> None:
+        n = note.strip() or (
+            "You are looping. STOP repeating the previous approach, reassess what failed, "
+            "and take a different surgical step."
+        )
+        with self._steer_lock:
+            self._interrupt_queue.append(n)
+            self._interrupt_event.set()
+        self.cancel_event.set()
+
     def _drain_steer_notes(self) -> list[str]:
         with self._steer_lock:
             notes = list(self._steer_queue)
             self._steer_queue.clear()
+        return notes
+
+    def _drain_interrupt_notes(self) -> list[str]:
+        with self._steer_lock:
+            notes = list(self._interrupt_queue)
+            self._interrupt_queue.clear()
+            self._interrupt_event.clear()
+        self.cancel_event.clear()
         return notes
 
     def reset_conversation(self) -> None:
@@ -156,6 +178,7 @@ class LocalAgent:
 
     def run_turn(self, user_input: str | list[dict[str, Any]]) -> str:
         self.cancel_event.clear()
+        self._drain_interrupt_notes()
         self._drain_steer_notes()
         self.refresh_system_prompt()
         self.messages.append({"role": "user", "content": user_input})
@@ -171,9 +194,38 @@ class LocalAgent:
         repeat_count = 0
         recent_sigs: list[str] = []
         cycle_hits = 0
+        fail_streaks: dict[str, int] = {}
+        def _handle_interrupt() -> None:
+            nonlocal last_tool_sig, repeat_count, cycle_hits, last_step_failed, empty_retries, fail_nudges
+            notes = self._drain_interrupt_notes()
+            for inote in notes:
+                self.messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "[URGENT USER INTERRUPT — STOP your previous approach immediately "
+                            f"and follow this instruction:]\n{inote}"
+                        ),
+                    }
+                )
+            last_tool_sig = ""
+            repeat_count = 0
+            recent_sigs.clear()
+            cycle_hits = 0
+            fail_streaks.clear()
+            last_step_failed = False
+            empty_retries = 0
+            fail_nudges = 0
+            if self.on_status_cb:
+                self.on_status_cb("Interrupted — following your new instruction...")
+            self.console.print("\n[yellow]Interrupted — switching to your new instruction...[/yellow]")
+
         for step in range(self.config.max_agent_steps):
             if self.cancel_event.is_set():
-                return final_text or "Stopped by user."
+                if self._interrupt_event.is_set():
+                    _handle_interrupt()
+                else:
+                    return final_text or "Stopped by user."
             for note in self._drain_steer_notes():
                 self.messages.append({"role": "user", "content": f"[User update]: {note}"})
             comp = self.context.maybe_compact(
@@ -225,6 +277,9 @@ class LocalAgent:
                     cancel_event=self.cancel_event,
                 )
             except GenerationCancelled:
+                if self._interrupt_event.is_set():
+                    _handle_interrupt()
+                    continue
                 return final_text or "Stopped by user."
             except RuntimeError as e:
                 err_str = str(e)
@@ -417,6 +472,24 @@ class LocalAgent:
                     result = self.tools.execute(name, args)
                 if _looks_like_tool_failure(result):
                     last_step_failed = True
+                    target = str(args.get("path") or args.get("command") or "")[:120]
+                    streak_key = f"{name}:{target}"
+                    streak = fail_streaks.get(streak_key, 0) + 1
+                    fail_streaks[streak_key] = streak
+                    if streak >= 4:
+                        return (
+                            f"Stopped: `{name}` failed {streak} times on `{target}` without progress. "
+                            "Last error:\n" + result[:400]
+                        )
+                    if streak >= 2:
+                        result += (
+                            f"\n\n[Loop guard: `{name}` has failed {streak} times on `{target}`. "
+                            "Do NOT guess the same approach again — `read_file` the exact target lines first, "
+                            "or change strategy.]"
+                        )
+                else:
+                    target = str(args.get("path") or args.get("command") or "")[:120]
+                    fail_streaks.pop(f"{name}:{target}", None)
                 if self.on_tool_result_cb:
                     self.on_tool_result_cb(name, args, result)
                 self.messages.append(

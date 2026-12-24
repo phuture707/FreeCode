@@ -519,6 +519,10 @@ class LocalCodeGUI:
         self.prompt_entry.bind("<Control-v>", self._on_ctrl_v)
         self.send_btn = ttk.Button(inp_row, text="Send", style="Accent.TButton", command=self._send_prompt)
         self.send_btn.pack(side=tk.LEFT)
+        self.interrupt_btn = ttk.Button(
+            inp_row, text="Interrupt", command=self._interrupt_generation, state=tk.DISABLED
+        )
+        self.interrupt_btn.pack(side=tk.LEFT, padx=(6, 0))
         self.stop_btn = ttk.Button(inp_row, text="Stop", command=self._stop_generation, state=tk.DISABLED)
         self.stop_btn.pack(side=tk.LEFT, padx=(6, 0))
         ttk.Button(inp_row, text="Copy Last", command=self._copy_last_reply).pack(side=tk.LEFT, padx=(6, 0))
@@ -1747,7 +1751,23 @@ class LocalCodeGUI:
             return
         self.agent.request_stop()
         self._activity_text = "Stopping..."
+        self.interrupt_btn.configure(state=tk.DISABLED)
         self.stop_btn.configure(state=tk.DISABLED)
+
+    def _interrupt_generation(self) -> None:
+        if not self._busy:
+            return
+        text = self.prompt_entry.get().strip()
+        if text:
+            self._prompt_history.append(text)
+            self._history_idx = -1
+            self.prompt_entry.delete(0, tk.END)
+        shown = text or "You are looping — stop repeating and try a different surgical step."
+        self._stream_started = False
+        self._think_started = False
+        self.agent.interrupt_with_note(text)
+        self._append_chat(f"\nyou (INTERRUPT)> {shown}\n", "err")
+        self._activity_text = "Interrupting & redirecting..."
 
     def _send_prompt(self) -> None:
         text = self.prompt_entry.get().strip()
@@ -1783,6 +1803,7 @@ class LocalCodeGUI:
         self._stream_started = False
         self._think_started = False
         self.send_btn.configure(text="Update")
+        self.interrupt_btn.configure(state=tk.NORMAL)
         self.stop_btn.configure(state=tk.NORMAL)
 
         def worker() -> None:
@@ -2006,6 +2027,7 @@ class LocalCodeGUI:
                         self._activity_text = "Idle"
                         self.activity_var.set("Idle")
                         self.send_btn.configure(text="Send", state=tk.NORMAL)
+                        self.interrupt_btn.configure(state=tk.DISABLED)
                         self.stop_btn.configure(state=tk.DISABLED)
                         self._update_status_bar()
                         if self._think_started:
