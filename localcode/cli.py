@@ -1,4 +1,4 @@
-"""Interactive CLI / REPL and one-shot runner for localcode."""
+"""Interactive CLI / REPL and one-shot runner for FreeCode."""
 
 from __future__ import annotations
 
@@ -250,7 +250,7 @@ def handle_slash_command(line: str, agent: LocalAgent, console: Console) -> bool
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="localcode", description="Local-first coding & file assistant")
+    p = argparse.ArgumentParser(prog="freecode", description="FreeCode — local-first coding & file assistant")
     p.add_argument("-C", "--workspace", default=".", help="Workspace directory (default: current directory)")
     p.add_argument("-m", "--model", default="", help="Model name (Ollama/OpenAI) or path to .gguf")
     p.add_argument("-b", "--backend", default="", choices=["", "auto", "llama_server", "ollama", "openai"], help="Model backend")

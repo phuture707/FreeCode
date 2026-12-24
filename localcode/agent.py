@@ -42,7 +42,7 @@ def build_system_prompt(workspace: Path, memory: PersistentMemory, project_brief
         else ""
     )
     return (
-        "You are localcode, a local-first AI assistant for coding and general local file tasks.\n"
+        "You are FreeCode, a local-first AI assistant for coding and general local file tasks.\n"
         f"Workspace: {workspace}\n"
         f"OS: {platform.system()} {platform.release()}"
         f"{brief_block}\n\n"
@@ -209,7 +209,7 @@ class LocalAgent:
                     streamed_any = True
                     if started_reasoning:
                         self.console.print()
-                    self.console.print("[bold cyan]localcode>[/bold cyan] ", end="")
+                    self.console.print("[bold cyan]FreeCode>[/bold cyan] ", end="")
                     if self.on_status_cb:
                         self.on_status_cb("Streaming response...")
                 self.console.print(tok, end="", markup=False, highlight=False)
@@ -263,7 +263,7 @@ class LocalAgent:
             if streamed_any or started_reasoning:
                 self.console.print()
             if not streamed_any and resp.content:
-                self.console.print("[bold cyan]localcode>[/bold cyan] ", end="")
+                self.console.print("[bold cyan]FreeCode>[/bold cyan] ", end="")
                 self.console.print(resp.content, markup=False)
 
             if resp.prompt_tokens:

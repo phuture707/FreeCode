@@ -26,7 +26,7 @@ from rich.console import Console
 from . import __version__
 from .agent import LocalAgent
 from .config import GLOBAL_DIR, MODEL_OVERRIDABLE_FIELDS, Config, canonical_model_key, get_central_models_dir
-from .model_manager import ModelManager, find_gguf_files, list_ollama_models
+from .model_manager import CLOUD_PRESETS, ModelManager, find_gguf_files, list_ollama_models, probe_openai_models
 from .repomap import brief_summary_line
 from .tools import IGNORE_DIRS, TOOL_SCHEMAS
 from .updater import UpdateInfo, apply_update, check_for_updates, spawn_restart
@@ -322,16 +322,19 @@ class LocalCodeGUI:
         self.tab_chat = ttk.Frame(self.nb, padding=10)
         self.tab_models = ttk.Frame(self.nb, padding=10)
         self.tab_browser = ttk.Frame(self.nb, padding=10)
+        self.tab_cloud = ttk.Frame(self.nb, padding=10)
         self.tab_setup = ttk.Frame(self.nb, padding=10)
 
         self.nb.add(self.tab_chat, text="Chat & Workspace")
         self.nb.add(self.tab_models, text="Models & Per-Model Config")
         self.nb.add(self.tab_browser, text="Online Model Browser")
+        self.nb.add(self.tab_cloud, text="Cloud API")
         self.nb.add(self.tab_setup, text="Setup & Dependencies")
 
         self._build_chat_tab()
         self._build_models_tab()
         self._build_browser_tab()
+        self._build_cloud_tab()
         self._build_setup_tab()
 
     def _build_chat_tab(self) -> None:
@@ -601,6 +604,156 @@ class LocalCodeGUI:
             "  (Source badge: 'custom' = saved override for this model, 'default' = global default.)"
         )
         ttk.Label(tips, text=tips_text, foreground="#8b949e", justify=tk.LEFT, font=("Segoe UI", 8)).pack(anchor="w")
+
+    def _build_cloud_tab(self) -> None:
+        note = ttk.Labelframe(self.tab_cloud, text="Connect a Frontier Model via API Key", padding=12)
+        note.pack(fill=tk.X, pady=(0, 10))
+        ttk.Label(
+            note,
+            text=(
+                "Use a pay-as-you-go (or free-tier) API key from OpenAI, Google Gemini, Anthropic (Claude), "
+                "OpenRouter, DeepSeek, Groq, or any OpenAI-compatible URL.\n"
+                "Note: Consumer web subscriptions (ChatGPT Plus, Claude Pro, Gemini web) generally do NOT include API keys."
+            ),
+            foreground="#8b949e",
+            justify=tk.LEFT,
+            wraplength=920,
+        ).pack(anchor="w")
+
+        form = ttk.Labelframe(self.tab_cloud, text="Provider Settings", padding=12)
+        form.pack(fill=tk.X, pady=(0, 10))
+        form.columnconfigure(1, weight=1)
+
+        preset_names = [*CLOUD_PRESETS.keys(), "Custom OpenAI-Compatible"]
+        initial_provider = "OpenAI"
+        for pname, pcfg in CLOUD_PRESETS.items():
+            if self.config.base_url.rstrip("/") == pcfg["base_url"].rstrip("/"):
+                initial_provider = pname
+                break
+
+        self.cloud_provider_var = tk.StringVar(value=initial_provider)
+        self.cloud_url_var = tk.StringVar(
+            value=self.config.base_url if self.config.base_url.startswith("http") else CLOUD_PRESETS["OpenAI"]["base_url"]
+        )
+        self.cloud_key_var = tk.StringVar(
+            value="" if self.config.api_key == "local" else self.config.api_key
+        )
+        self.cloud_model_var = tk.StringVar(
+            value=self.config.model or CLOUD_PRESETS[initial_provider]["model"] if initial_provider in CLOUD_PRESETS else (self.config.model or "")
+        )
+        self.cloud_show_key = tk.BooleanVar(value=False)
+        self.cloud_status_var = tk.StringVar(value="Enter an API key, pick a model, and click Save & Connect.")
+
+        ttk.Label(form, text="Provider:").grid(row=0, column=0, sticky="w", pady=5, padx=(0, 10))
+        cb = ttk.Combobox(form, textvariable=self.cloud_provider_var, values=preset_names, state="readonly")
+        cb.grid(row=0, column=1, sticky="ew", pady=5)
+        cb.bind("<<ComboboxSelected>>", self._on_cloud_preset_change)
+
+        ttk.Label(form, text="Base URL:").grid(row=1, column=0, sticky="w", pady=5, padx=(0, 10))
+        ttk.Entry(form, textvariable=self.cloud_url_var).grid(row=1, column=1, sticky="ew", pady=5)
+
+        ttk.Label(form, text="API Key:").grid(row=2, column=0, sticky="w", pady=5, padx=(0, 10))
+        key_row = ttk.Frame(form)
+        key_row.grid(row=2, column=1, sticky="ew", pady=5)
+        self.cloud_key_entry = ttk.Entry(key_row, textvariable=self.cloud_key_var, show="*")
+        self.cloud_key_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Checkbutton(
+            key_row,
+            text="Show",
+            variable=self.cloud_show_key,
+            command=lambda: self.cloud_key_entry.configure(show="" if self.cloud_show_key.get() else "*"),
+        ).pack(side=tk.LEFT, padx=(8, 0))
+
+        ttk.Label(form, text="Model Name:").grid(row=3, column=0, sticky="w", pady=5, padx=(0, 10))
+        model_row = ttk.Frame(form)
+        model_row.grid(row=3, column=1, sticky="ew", pady=5)
+        self.cloud_model_combo = ttk.Combobox(model_row, textvariable=self.cloud_model_var)
+        self.cloud_model_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        ttk.Button(model_row, text="Fetch Models", command=self._fetch_cloud_models).pack(side=tk.LEFT, padx=(8, 0))
+
+        btn_row = ttk.Frame(self.tab_cloud)
+        btn_row.pack(fill=tk.X, pady=(4, 0))
+        ttk.Button(
+            btn_row,
+            text="Save & Connect",
+            style="Accent.TButton",
+            command=self._connect_cloud_api,
+        ).pack(side=tk.LEFT)
+        ttk.Button(
+            btn_row,
+            text="Switch Back to Local GGUF",
+            command=self._switch_back_to_local,
+        ).pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Label(btn_row, textvariable=self.cloud_status_var, foreground="#8b949e").pack(side=tk.LEFT, padx=12)
+
+    def _on_cloud_preset_change(self, _evt: Any = None) -> None:
+        pname = self.cloud_provider_var.get()
+        if pname in CLOUD_PRESETS:
+            pcfg = CLOUD_PRESETS[pname]
+            self.cloud_url_var.set(pcfg["base_url"])
+            self.cloud_model_var.set(pcfg["model"])
+            self.cloud_status_var.set(f"Preset loaded: {pname} ({pcfg['backend']})")
+
+    def _fetch_cloud_models(self) -> None:
+        pname = self.cloud_provider_var.get()
+        url = self.cloud_url_var.get().strip()
+        key = self.cloud_key_var.get().strip()
+        if pname == "Anthropic (Claude)":
+            defaults = [
+                "claude-sonnet-4-20250514",
+                "claude-opus-4-20250514",
+                "claude-3-7-sonnet-20250219",
+                "claude-3-5-haiku-20241022",
+            ]
+            self.cloud_model_combo.configure(values=defaults)
+            self.cloud_status_var.set("Loaded common Claude model IDs.")
+            return
+        self.cloud_status_var.set("Fetching models from provider...")
+
+        def worker() -> None:
+            models = probe_openai_models(url, key)
+            self.ui_queue.put(("cloud_models_ready", models))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _connect_cloud_api(self) -> None:
+        pname = self.cloud_provider_var.get()
+        url = self.cloud_url_var.get().strip()
+        key = self.cloud_key_var.get().strip()
+        model = self.cloud_model_var.get().strip()
+        if not url:
+            messagebox.showwarning("Missing Base URL", "Enter the provider API base URL.", parent=self.root)
+            return
+        if not key:
+            messagebox.showwarning("Missing API Key", "Enter your API key first.", parent=self.root)
+            return
+        if not model:
+            messagebox.showwarning("Missing Model", "Enter or select a model name.", parent=self.root)
+            return
+
+        backend = CLOUD_PRESETS[pname]["backend"] if pname in CLOUD_PRESETS else "openai"
+        self.cloud_status_var.set(f"Connecting to {pname} ({model})...")
+        self.nb.select(self.tab_chat)
+        self._append_chat(f"Connecting to cloud provider {pname} (`{model}`)...\n", "sys")
+
+        def worker() -> None:
+            if backend == "anthropic":
+                ok, msg = self.model_manager.connect_anthropic(url, model, api_key=key)
+            else:
+                ok, msg = self.model_manager.connect_openai(url, model, api_key=key)
+            if ok:
+                self.config.save_global()
+            self.ui_queue.put(("model_loaded", (ok, msg)))
+            self.ui_queue.put(("cloud_status", msg if ok else f"Failed: {msg}"))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _switch_back_to_local(self) -> None:
+        self.config.backend = "llama_server"
+        self.config.save_global()
+        self.cloud_status_var.set("Switched backend back to local llama_server.")
+        self._update_status_bar()
+        self.nb.select(self.tab_models)
 
     def _build_setup_tab(self) -> None:
         env_box = ttk.Labelframe(self.tab_setup, text="Environment & Dependencies Check", padding=10)
@@ -1785,7 +1938,7 @@ class LocalCodeGUI:
                             self._think_started = False
                         if not self._stream_started:
                             self._stream_started = True
-                            chat_batch.append(("localcode> ", "assistant"))
+                            chat_batch.append(("FreeCode> ", "assistant"))
                         chat_batch.append((payload, "assistant"))
                     elif kind == "chat_tool":
                         name, args = payload
@@ -1863,7 +2016,7 @@ class LocalCodeGUI:
                             if self._stream_started:
                                 chat_batch.append(("\n", "assistant"))
                             elif body:
-                                chat_batch.append((f"localcode> {body}\n", "assistant"))
+                                chat_batch.append((f"FreeCode> {body}\n", "assistant"))
                         else:
                             chat_batch.append((f"\nError: {body}\n", "err"))
                         self._stream_started = False
@@ -1895,6 +2048,17 @@ class LocalCodeGUI:
                             self.hf_status_var.set(f"{repo_id}: {len(files)} GGUF option(s).")
                         else:
                             self.hf_status_var.set(f"Repo error: {data}")
+                    elif kind == "cloud_models_ready":
+                        models = payload
+                        if models:
+                            self.cloud_model_combo.configure(values=models)
+                            if not self.cloud_model_var.get().strip():
+                                self.cloud_model_var.set(models[0])
+                            self.cloud_status_var.set(f"Fetched {len(models)} model(s).")
+                        else:
+                            self.cloud_status_var.set("Could not fetch models (check URL/API key, or type model name).")
+                    elif kind == "cloud_status":
+                        self.cloud_status_var.set(payload)
                     elif kind == "ggufs_ready":
                         self.env_labels["models"].set(
                             f"{len(payload)} .gguf file(s) found" if payload else "None found yet"

@@ -88,11 +88,46 @@ def list_ollama_models(base_url: str = "http://127.0.0.1:11434") -> list[dict[st
     return []
 
 
+CLOUD_PRESETS: dict[str, dict[str, str]] = {
+    "OpenAI": {
+        "backend": "openai",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4.1",
+    },
+    "Google Gemini": {
+        "backend": "openai",
+        "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+        "model": "gemini-2.5-pro",
+    },
+    "Anthropic (Claude)": {
+        "backend": "anthropic",
+        "base_url": "https://api.anthropic.com/v1",
+        "model": "claude-sonnet-4-20250514",
+    },
+    "OpenRouter": {
+        "backend": "openai",
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "anthropic/claude-sonnet-4",
+    },
+    "DeepSeek": {
+        "backend": "openai",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-chat",
+    },
+    "Groq": {
+        "backend": "openai",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "llama-3.3-70b-versatile",
+    },
+}
+
+
 def probe_openai_models(base_url: str, api_key: str = "local") -> list[str]:
     """Probe an OpenAI-compatible /v1/models endpoint."""
     try:
         headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
-        resp = httpx.get(f"{base_url.rstrip('/')}/models", headers=headers, timeout=2.0)
+        timeout = 6.0 if base_url.lower().startswith("https://") else 2.0
+        resp = httpx.get(f"{base_url.rstrip('/')}/models", headers=headers, timeout=timeout)
         if resp.status_code == 200:
             data = resp.json().get("data", [])
             return [m.get("id", "") for m in data if m.get("id")]
@@ -241,6 +276,12 @@ class ModelManager:
         if backend == "openai":
             return self.connect_openai(self.config.base_url, self.config.model or None)
 
+        if backend == "anthropic":
+            return self.connect_anthropic(
+                self.config.base_url or CLOUD_PRESETS["Anthropic (Claude)"]["base_url"],
+                self.config.model or CLOUD_PRESETS["Anthropic (Claude)"]["model"],
+            )
+
         # Auto-detection order:
         # 1. Existing OpenAI-compatible server on configured base_url (e.g., 8080/8089)
         for url in (self.config.base_url, f"http://127.0.0.1:{self.config.llama_server_port}/v1", "http://127.0.0.1:1234/v1"):
@@ -284,21 +325,49 @@ class ModelManager:
         self._register_cleanup()
         return True, f"Connected to Ollama model `{chosen}` (ctx={self.config.ctx_size})."
 
-    def connect_openai(self, base_url: str, model_name: str | None = None) -> tuple[bool, str]:
+    def connect_openai(
+        self, base_url: str, model_name: str | None = None, api_key: str | None = None
+    ) -> tuple[bool, str]:
         url = base_url.rstrip("/")
-        models = probe_openai_models(url, self.config.api_key)
+        key = api_key if api_key is not None else self.config.api_key
+        models = probe_openai_models(url, key)
         if not models and not model_name:
-            return False, f"No models responded at {url}/models."
+            return False, f"No models responded at {url}/models. Check the URL, API key, or enter a model name manually."
         chosen = model_name or models[0]
         self.unload()
         self.config.apply_model_settings(chosen)
         self.config.model = chosen
+        self.config.base_url = url
+        self.config.backend = "openai"
+        if api_key is not None:
+            self.config.api_key = key
         self.config.gguf_path = ""
         self.active_backend = "openai"
         self.active_base_url = url
         self.active_model = chosen
         self._native_tools_disabled = False
         return True, f"Connected to {url} using `{chosen}`."
+
+    def connect_anthropic(
+        self, base_url: str, model_name: str, api_key: str | None = None
+    ) -> tuple[bool, str]:
+        url = (base_url or "https://api.anthropic.com/v1").rstrip("/")
+        key = (api_key if api_key is not None else self.config.api_key).strip()
+        if not key or key == "local":
+            return False, "Anthropic requires a valid API key (starts with sk-ant-)."
+        chosen = (model_name or "claude-sonnet-4-20250514").strip()
+        self.unload()
+        self.config.apply_model_settings(chosen)
+        self.config.model = chosen
+        self.config.base_url = url
+        self.config.backend = "anthropic"
+        self.config.api_key = key
+        self.config.gguf_path = ""
+        self.active_backend = "anthropic"
+        self.active_base_url = url
+        self.active_model = chosen
+        self._native_tools_disabled = False
+        return True, f"Connected to Anthropic ({url}) using `{chosen}`."
 
     def load_gguf(self, gguf_path: Path) -> tuple[bool, str]:
         """Launch llama-server with the specified GGUF model and wait until healthy."""
@@ -509,6 +578,176 @@ class ModelManager:
                 prepared.append(msg)
         return prepared
 
+    def _anthropic_chat_completion(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        on_token: Callable[[str], None] | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> ChatResponse:
+        """Send a streaming chat completion to Anthropic's native /v1/messages endpoint."""
+        system_parts: list[str] = []
+        anth_msgs: list[dict[str, Any]] = []
+
+        for m in messages:
+            role = m.get("role", "")
+            content = m.get("content", "")
+            if role == "system":
+                if isinstance(content, str) and content.strip():
+                    system_parts.append(content)
+                continue
+            if role == "tool":
+                block = {
+                    "type": "tool_result",
+                    "tool_use_id": m.get("tool_call_id", "call_0"),
+                    "content": content if isinstance(content, str) else json.dumps(content),
+                }
+                if anth_msgs and anth_msgs[-1]["role"] == "user" and isinstance(anth_msgs[-1]["content"], list):
+                    anth_msgs[-1]["content"].append(block)
+                else:
+                    anth_msgs.append({"role": "user", "content": [block]})
+                continue
+            if role == "assistant":
+                blocks: list[dict[str, Any]] = []
+                if isinstance(content, str) and content:
+                    blocks.append({"type": "text", "text": content})
+                for tc in m.get("tool_calls") or []:
+                    fn = tc.get("function", {})
+                    raw_args = fn.get("arguments", "{}")
+                    try:
+                        parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
+                    except json.JSONDecodeError:
+                        parsed_args = {}
+                    blocks.append(
+                        {
+                            "type": "tool_use",
+                            "id": tc.get("id", "call_0"),
+                            "name": fn.get("name", ""),
+                            "input": parsed_args if isinstance(parsed_args, dict) else {},
+                        }
+                    )
+                if blocks:
+                    anth_msgs.append({"role": "assistant", "content": blocks})
+                continue
+            # user message (text or multimodal content list)
+            if isinstance(content, list):
+                user_blocks: list[dict[str, Any]] = []
+                for part in content:
+                    if part.get("type") == "text":
+                        user_blocks.append({"type": "text", "text": part.get("text", "")})
+                    elif part.get("type") == "image_url":
+                        url = (part.get("image_url") or {}).get("url", "")
+                        if url.startswith("data:") and ";base64," in url:
+                            header, b64 = url.split(";base64,", 1)
+                            media_type = header[5:] or "image/png"
+                            user_blocks.append(
+                                {
+                                    "type": "image",
+                                    "source": {"type": "base64", "media_type": media_type, "data": b64},
+                                }
+                            )
+                anth_msgs.append({"role": "user", "content": user_blocks or ""})
+            else:
+                if anth_msgs and anth_msgs[-1]["role"] == "user" and isinstance(anth_msgs[-1]["content"], str):
+                    anth_msgs[-1]["content"] += "\n\n" + str(content)
+                else:
+                    anth_msgs.append({"role": "user", "content": str(content)})
+
+        payload: dict[str, Any] = {
+            "model": self.active_model,
+            "max_tokens": min(int(self.config.max_tokens or 4096), 8192),
+            "messages": anth_msgs,
+            "stream": True,
+        }
+        if system_parts:
+            payload["system"] = "\n\n".join(system_parts)
+        if tools:
+            payload["tools"] = [
+                {
+                    "name": t["function"]["name"],
+                    "description": t["function"].get("description", ""),
+                    "input_schema": t["function"].get("parameters", {"type": "object", "properties": {}}),
+                }
+                for t in tools
+                if t.get("type") == "function" and "function" in t
+            ]
+
+        headers = {
+            "Content-Type": "application/json",
+            "x-api-key": self.config.api_key,
+            "anthropic-version": "2023-06-01",
+        }
+        url = f"{self.active_base_url.rstrip('/')}/messages"
+        content_parts: list[str] = []
+        tool_blocks: dict[int, dict[str, Any]] = {}
+        prompt_tokens = 0
+        completion_tokens = 0
+
+        with httpx.Client(timeout=httpx.Timeout(180.0, connect=10.0)) as client:
+            with client.stream("POST", url, json=payload, headers=headers) as resp:
+                if resp.status_code >= 400:
+                    body = resp.read().decode("utf-8", errors="replace")
+                    raise RuntimeError(f"Anthropic API error {resp.status_code}: {body[:500]}")
+
+                for line in resp.iter_lines():
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise GenerationCancelled("Stopped by user.")
+                    if not line or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str:
+                        continue
+                    try:
+                        evt = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    etype = evt.get("type")
+                    if etype == "message_start":
+                        u = (evt.get("message") or {}).get("usage") or {}
+                        prompt_tokens = int(u.get("input_tokens") or 0)
+                    elif etype == "content_block_start":
+                        idx = int(evt.get("index", 0))
+                        cb = evt.get("content_block") or {}
+                        if cb.get("type") == "tool_use":
+                            tool_blocks[idx] = {
+                                "id": cb.get("id", f"call_{idx}"),
+                                "name": cb.get("name", ""),
+                                "args_parts": [],
+                            }
+                    elif etype == "content_block_delta":
+                        idx = int(evt.get("index", 0))
+                        delta = evt.get("delta") or {}
+                        if delta.get("type") == "text_delta":
+                            txt = delta.get("text", "")
+                            if txt:
+                                content_parts.append(txt)
+                                if on_token:
+                                    on_token(txt)
+                        elif delta.get("type") == "input_json_delta" and idx in tool_blocks:
+                            tool_blocks[idx]["args_parts"].append(delta.get("partial_json", ""))
+                    elif etype == "message_delta":
+                        u = evt.get("usage") or {}
+                        completion_tokens = int(u.get("output_tokens") or completion_tokens)
+
+        tool_calls = [
+            {
+                "id": tb["id"],
+                "type": "function",
+                "function": {
+                    "name": tb["name"],
+                    "arguments": "".join(tb["args_parts"]) or "{}",
+                },
+            }
+            for _, tb in sorted(tool_blocks.items())
+        ]
+        return ChatResponse(
+            content="".join(content_parts),
+            tool_calls=tool_calls,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+        )
+
     def chat_completion(
         self,
         messages: list[dict[str, Any]],
@@ -517,9 +756,14 @@ class ModelManager:
         on_reasoning: Callable[[str], None] | None = None,
         cancel_event: threading.Event | None = None,
     ) -> ChatResponse:
-        """Send a streaming chat completion request to the active local model."""
+        """Send a streaming chat completion request to the active model."""
         if not self.is_connected():
             raise RuntimeError("No model connected. Run /model to load or select a model.")
+
+        if self.active_backend == "anthropic":
+            return self._anthropic_chat_completion(
+                messages, tools=tools, on_token=on_token, cancel_event=cancel_event
+            )
 
         use_native_tools = bool(tools) and not self._native_tools_disabled
         req_messages = self._prepare_messages(

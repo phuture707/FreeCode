@@ -10,7 +10,7 @@ $GlobalDir = Join-Path $env:USERPROFILE ".localcode"
 $ConfigPath = Join-Path $GlobalDir "config.json"
 $LlamaCudaDir = Join-Path $GlobalDir "llama-cuda"
 
-Write-Host "=== localcode Installer ===" -ForegroundColor Cyan
+Write-Host "=== FreeCode Installer ===" -ForegroundColor Cyan
 
 # 1. Check Python >= 3.10
 $py = Get-Command python -ErrorAction SilentlyContinue
@@ -23,8 +23,8 @@ if (-not $py) {
 $pyVer = & python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
 Write-Host "[OK] Python $pyVer ($($py.Source))" -ForegroundColor Green
 
-# 2. Install localcode package + dependencies (httpx, rich, psutil)
-Write-Host "Installing localcode and Python dependencies..." -ForegroundColor Cyan
+# 2. Install FreeCode package + dependencies (httpx, rich, psutil)
+Write-Host "Installing FreeCode and Python dependencies..." -ForegroundColor Cyan
 Push-Location $RepoRoot
 try {
     & python -m pip install --no-build-isolation -e .
@@ -124,11 +124,11 @@ if ($foundGgufs) {
 }
 
 Write-Host "`nSetup complete!" -ForegroundColor Green
-Write-Host "  CLI: localcode"
-Write-Host "  GUI: localcode-gui  (or: localcode --gui)"
+Write-Host "  CLI: freecode"
+Write-Host "  GUI: freecode-gui  (or: freecode --gui)"
 
 if (-not $NoLaunch) {
-    $launch = Read-Host "Launch localcode GUI now? [Y/n]"
+    $launch = Read-Host "Launch FreeCode GUI now? [Y/n]"
     if ($launch -eq "" -or $launch -match "^[yY]") {
         Start-Process python -ArgumentList "-m", "localcode.gui" -WorkingDirectory $RepoRoot
     }
