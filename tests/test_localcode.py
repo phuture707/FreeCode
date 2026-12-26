@@ -11,7 +11,7 @@ import localcode.config as cfg_mod
 from localcode.agent import LocalAgent, _looks_like_tool_failure
 from localcode.config import Config, canonical_model_key
 from localcode.memory import ContextManager, PersistentMemory, truncate_tool_output
-from localcode.model_manager import ChatResponse, GenerationCancelled, parse_fallback_tool_calls
+from localcode.model_manager import ChatResponse, GenerationCancelled, ModelManager, parse_fallback_tool_calls
 from localcode.repomap import brief_summary_line, get_or_refresh_project_brief
 from localcode.tools import ToolExecutor
 from localcode.updater import apply_update, get_app_repo_dir
@@ -312,6 +312,21 @@ class TestLocalCode(unittest.TestCase):
         self.assertTrue(
             any("URGENT USER INTERRUPT" in str(m.get("content", "")) for m in agent.messages)
         )
+
+    def test_prepare_messages_alternates_after_tool_before_user(self) -> None:
+        msgs = [
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "do task"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "list_dir", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "c1", "name": "list_dir", "content": "a.py"},
+            {"role": "user", "content": "[URGENT USER INTERRUPT] ok?"},
+            {"role": "user", "content": "and check b.py"},
+        ]
+        out = ModelManager._prepare_messages(msgs, fallback_tools=None)
+        roles = [m["role"] for m in out]
+        self.assertEqual(roles, ["system", "user", "assistant", "tool", "assistant", "user"])
+        self.assertIn("ok?", out[-1]["content"])
+        self.assertIn("and check b.py", out[-1]["content"])
 
 
 if __name__ == "__main__":

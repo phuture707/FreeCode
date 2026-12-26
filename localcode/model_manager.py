@@ -570,15 +570,28 @@ class ModelManager:
                     "Available tools:\n" + "\n".join(tool_lines)
                 )
 
-            # Merge consecutive user string messages so strict templates (e.g. Mistral) don't reject them
-            if (
-                prepared
-                and prepared[-1]["role"] == "user"
-                and msg["role"] == "user"
-                and isinstance(prepared[-1]["content"], str)
-                and isinstance(msg["content"], str)
-            ):
-                prepared[-1]["content"] = f"{prepared[-1]['content']}\n\n{msg['content']}"
+            # Strict Jinja templates (e.g. Mistral/Devstral) forbid `tool` followed directly by `user`
+            if prepared and prepared[-1]["role"] == "tool" and msg["role"] == "user":
+                prepared.append({"role": "assistant", "content": "Acknowledged. Waiting for your instruction."})
+
+            # Merge consecutive user messages (including mixed str + multimodal list) so strict templates accept them
+            if prepared and prepared[-1]["role"] == "user" and msg["role"] == "user":
+                prev_c = prepared[-1]["content"]
+                new_c = msg["content"]
+                if isinstance(prev_c, str) and isinstance(new_c, str):
+                    prepared[-1]["content"] = f"{prev_c}\n\n{new_c}" if prev_c else new_c
+                else:
+                    prev_list = (
+                        list(prev_c)
+                        if isinstance(prev_c, list)
+                        else ([{"type": "text", "text": str(prev_c)}] if prev_c else [])
+                    )
+                    new_list = (
+                        list(new_c)
+                        if isinstance(new_c, list)
+                        else ([{"type": "text", "text": str(new_c)}] if new_c else [])
+                    )
+                    prepared[-1]["content"] = prev_list + new_list
             else:
                 prepared.append(msg)
         return prepared
@@ -807,11 +820,12 @@ class ModelManager:
                     body = resp.read().decode("utf-8", errors="replace")
                     if (
                         use_native_tools
-                        and resp.status_code == 400
+                        and resp.status_code in (400, 500)
                         and (
                             "Unable to generate parser for this template" in body
                             or "Automatic parser generation failed" in body
                             or "Jinja Exception" in body
+                            or "roles must alternate" in body
                         )
                     ):
                         self._native_tools_disabled = True

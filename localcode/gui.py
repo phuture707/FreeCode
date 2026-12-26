@@ -347,6 +347,7 @@ class LocalCodeGUI:
         self.ws_combo.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=6)
         self.ws_combo.bind("<<ComboboxSelected>>", lambda _e: self._switch_workspace(Path(self.ws_var.get())))
         ttk.Button(ws_bar, text="Browse...", command=self._choose_workspace).pack(side=tk.LEFT, padx=(0, 4))
+        ttk.Button(ws_bar, text="New...", command=self._new_workspace_dialog).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(ws_bar, text="Brief", command=self._open_brief_dialog).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(ws_bar, text="Memory", command=self._open_memory_dialog).pack(side=tk.LEFT, padx=(0, 4))
         ttk.Button(ws_bar, text="Compact", command=self._compact_now).pack(side=tk.LEFT, padx=(0, 8))
@@ -1428,6 +1429,104 @@ class LocalCodeGUI:
         d = filedialog.askdirectory(title="Select Workspace Folder", initialdir=str(self.workspace))
         if d:
             self._switch_workspace(Path(d))
+
+    def _new_workspace_dialog(self) -> None:
+        win = tk.Toplevel(self.root)
+        win.title("New Workspace")
+        win.geometry("520x210")
+        win.configure(bg="#0f1115")
+        win.transient(self.root)
+        win.grab_set()
+
+        frame = ttk.Frame(win, padding=14)
+        frame.pack(fill=tk.BOTH, expand=True)
+        frame.columnconfigure(1, weight=1)
+
+        default_parent = self.workspace.parent if self.workspace.parent.is_dir() else self.workspace
+        parent_var = tk.StringVar(value=str(default_parent))
+        name_var = tk.StringVar(value="")
+        init_git_var = tk.BooleanVar(value=True)
+
+        ttk.Label(frame, text="Parent Folder:").grid(row=0, column=0, sticky="w", pady=6, padx=(0, 8))
+        p_row = ttk.Frame(frame)
+        p_row.grid(row=0, column=1, sticky="ew", pady=6)
+        ttk.Entry(p_row, textvariable=parent_var).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        def pick_parent() -> None:
+            d = filedialog.askdirectory(title="Select Parent Folder", initialdir=parent_var.get() or str(self.workspace), parent=win)
+            if d:
+                parent_var.set(d)
+
+        ttk.Button(p_row, text="Browse...", command=pick_parent).pack(side=tk.LEFT, padx=(6, 0))
+
+        ttk.Label(frame, text="Project Name:").grid(row=1, column=0, sticky="w", pady=6, padx=(0, 8))
+        name_entry = ttk.Entry(frame, textvariable=name_var)
+        name_entry.grid(row=1, column=1, sticky="ew", pady=6)
+        name_entry.focus_set()
+
+        ttk.Checkbutton(frame, text="Initialize Git repository (git init)", variable=init_git_var).grid(
+            row=2, column=1, sticky="w", pady=(4, 10)
+        )
+
+        def create_and_open(_evt: Any = None) -> None:
+            parent_str = parent_var.get().strip()
+            name = name_var.get().strip()
+            if not parent_str:
+                messagebox.showwarning("Missing Folder", "Select or enter a parent folder.", parent=win)
+                return
+            if not name or any(ch in name for ch in r'<>:"/\|?*'):
+                messagebox.showwarning(
+                    "Invalid Name",
+                    "Enter a valid folder name (without <>:\"/\\|?*).",
+                    parent=win,
+                )
+                return
+            target = (Path(parent_str).expanduser() / name).resolve()
+            if target.exists():
+                if target.is_dir():
+                    if not messagebox.askyesno(
+                        "Folder Exists",
+                        f"'{target}' already exists.\nOpen it as the active workspace?",
+                        parent=win,
+                    ):
+                        return
+                else:
+                    messagebox.showerror("Name Conflict", f"A file already exists at:\n{target}", parent=win)
+                    return
+            else:
+                try:
+                    target.mkdir(parents=True, exist_ok=True)
+                except OSError as exc:
+                    messagebox.showerror("Create Failed", str(exc), parent=win)
+                    return
+
+            git_note = ""
+            if init_git_var.get() and not (target / ".git").exists():
+                try:
+                    res = subprocess.run(
+                        ["git", "init"],
+                        cwd=str(target),
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                        creationflags=_no_window_flags(),
+                    )
+                    if res.returncode == 0:
+                        git_note = " (git initialized)"
+                except Exception:
+                    pass
+
+            win.destroy()
+            self._switch_workspace(target)
+            if git_note:
+                self._append_chat(f"Created new workspace: {target}{git_note}\n", "sys")
+
+        name_entry.bind("<Return>", create_and_open)
+
+        btns = ttk.Frame(frame)
+        btns.grid(row=3, column=0, columnspan=2, sticky="e", pady=(6, 0))
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(btns, text="Create & Open", style="Accent.TButton", command=create_and_open).pack(side=tk.LEFT)
 
     def _open_workspace_folder(self) -> None:
         try:
